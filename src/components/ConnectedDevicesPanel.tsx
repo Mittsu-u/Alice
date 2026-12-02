@@ -1,7 +1,7 @@
 import { t, useTranslation } from "../i18n";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Laptop, LoaderCircle, MonitorSmartphone, Zap } from "lucide-react";
+import { ChevronLeft, Laptop, LoaderCircle, MonitorSmartphone, Palette, Zap } from "lucide-react";
 import { DeviceArt } from "../devices/DeviceArt";
 import { deviceArtFor } from "../devices/deviceArtFor";
 import {
@@ -20,6 +20,40 @@ import {
 import type { ConnectedDevicesState, PcBattery } from "../hooks/useConnectedDevices";
 import "./QuickPanel.css";
 
+interface AudioOutput {
+	id: string;
+	name: string;
+	is_default: boolean;
+}
+
+/**
+ * The product part of an output's name: Windows calls every output
+ * "Speakers (…)" / "Altavoces (…)" and puts the device in the parentheses.
+ */
+function outputLabel(name: string): string {
+	const inner = name.match(/\(([^()]*)\)\s*$/);
+	return (inner ? inner[1] : name).replace(/^\d+\s*-\s*/, "").trim() || name;
+}
+
+/** Whether an output belongs to a device row, matched by name. */
+function outputMatches(output: AudioOutput, deviceName: string): boolean {
+	const device = deviceName.trim().toLowerCase();
+	if (!device) return false;
+	const full = output.name.trim().toLowerCase();
+	const label = outputLabel(output.name).toLowerCase();
+	return (
+		full === device ||
+		label === device ||
+		full.includes(`(${device})`) ||
+		// Bluetooth outputs can add a suffix: "Headphones (WH-1000XM4 Stereo)".
+		label.startsWith(`${device} `)
+	);
+}
+
+/** How often the outputs are re-read while the panel is open, so a switch
+ * made elsewhere (Windows' own flyout) shows up. */
+const OUTPUTS_POLL_MS = 3000;
+
 interface ConnectedDevicesPanelProps {
 	data: ConnectedDevicesState;
 	/** Final notch height, independent of the shell's expansion animation. */
@@ -33,6 +67,8 @@ interface ConnectedDevicesPanelProps {
 	 * grow with the list (up to its limit) instead of keeping a fixed size.
 	 */
 	onContentHeight?: (height: number) => void;
+	/** When set, a back button in the header returns to the music player. */
+	onBack?: () => void;
 }
 
 /** Room for the loading spinner or the empty message. */
@@ -87,7 +123,8 @@ export function ConnectedDevicesPanel({
 	height,
 	buds,
 	lowThreshold,
-	onContentHeight
+	onContentHeight,
+	onBack
 }: ConnectedDevicesPanelProps) {
 	const { locale } = useTranslation();
 	const panelRef = useRef<HTMLDivElement>(null);
@@ -98,6 +135,38 @@ export function ConnectedDevicesPanel({
 	const [expanded, setExpanded] = useState<string | null>(null);
 	// Bumped when a look is picked, so the rows draw the new pick.
 	const [looksVersion, setLooksVersion] = useState(0);
+
+	// Windows' playback outputs, for switching the one in use.
+	const [outputs, setOutputs] = useState<AudioOutput[]>([]);
+	const [switching, setSwitching] = useState<string | null>(null);
+	const refreshOutputs = useCallback(() => {
+		invoke<AudioOutput[]>("list_audio_outputs")
+			.then(setOutputs)
+			.catch(() => {});
+	}, []);
+	useEffect(() => {
+		refreshOutputs();
+		const timer = window.setInterval(refreshOutputs, OUTPUTS_POLL_MS);
+		return () => window.clearInterval(timer);
+	}, [refreshOutputs]);
+	// A device plugged in or out adds or removes an output.
+	useEffect(refreshOutputs, [devices, wired, refreshOutputs]);
+	const pickOutput = (output: AudioOutput) => {
+		if (output.is_default || switching) return;
+		setSwitching(output.id);
+		// Show the pick at once; the next read confirms it.
+		setOutputs((list) => list.map((o) => ({ ...o, is_default: o.id === output.id })));
+		invoke("set_default_audio_output", { id: output.id })
+			.catch(() => {})
+			.finally(() => {
+				setSwitching(null);
+				refreshOutputs();
+			});
+	};
+	// The playback output a device row stands for, if it has one.
+	const outputFor = (entry: DeviceEntry) =>
+		entry.kind === "audio" ? (outputs.find((o) => outputMatches(o, entry.name)) ?? null) : null;
+	const activeOutputFor = (entry: DeviceEntry) => outputFor(entry)?.is_default ?? false;
 
 	useEffect(() => {
 		// Earbuds' own levels go stale; read them again (the backend skips
@@ -192,6 +261,13 @@ export function ConnectedDevicesPanel({
 	};
 
 	const subText = (entry: DeviceEntry) => {
+		const base = baseSubText(entry);
+		return activeOutputFor(entry)
+			? `${base} · ${t("ui.connectedDevicesPanel.inUse")}`
+			: base;
+	};
+
+	const baseSubText = (entry: DeviceEntry) => {
 		if (entry.kind === "pc" && pc) return pcStatus(pc);
 		if (entry.wired)
 			return entry.id === "jack"
@@ -277,6 +353,15 @@ export function ConnectedDevicesPanel({
 			onClick={(e) => e.stopPropagation()}
 		>
 			<div ref={headerRef} className="qp-header">
+				{onBack && (
+					<button
+						className="bh-back"
+						aria-label={t("ui.connectedDevicesPanel.backToMusic")}
+						onClick={onBack}
+					>
+						<ChevronLeft />
+					</button>
+				)}
 				<span className="qp-row-icon bh-title-icon">
 					<MonitorSmartphone />
 				</span>
@@ -300,6 +385,10 @@ export function ConnectedDevicesPanel({
 									{group.entries.map((entry) => {
 										const lookable = entry.kind === "audio";
 										const open = lookable && expanded === entry.id;
+										// Clicking an audio row makes it the output in use; its
+										// look is picked from the palette button beside it.
+										const output = outputFor(entry);
+										const active = output?.is_default ?? false;
 										const row = (
 											<>
 												<span className="bh-art">
@@ -317,15 +406,35 @@ export function ConnectedDevicesPanel({
 											</>
 										);
 										return (
-											<li key={entry.id} className={`bh-item${open ? " expanded" : ""}`}>
+											<li
+												key={entry.id}
+												className={`bh-item${open ? " expanded" : ""}${active ? " in-use" : ""}`}
+											>
 												{lookable ? (
-													<button
-														className="bh-row bh-row-button"
-														aria-expanded={open}
-														onClick={() => setExpanded(open ? null : entry.id)}
-													>
-														{row}
-													</button>
+													<div className="bh-row-line">
+														<button
+															className="bh-row bh-row-button"
+															aria-pressed={output ? active : undefined}
+															aria-expanded={output ? undefined : open}
+															onClick={() =>
+																output
+																	? pickOutput(output)
+																	: setExpanded(open ? null : entry.id)
+															}
+														>
+															{row}
+														</button>
+														{output && (
+															<button
+																className={`bh-looks-toggle${open ? " on" : ""}`}
+																aria-label={t("ui.bluetoothPanel.looksLike")}
+																aria-expanded={open}
+																onClick={() => setExpanded(open ? null : entry.id)}
+															>
+																<Palette />
+															</button>
+														)}
+													</div>
 												) : (
 													<div className="bh-row">{row}</div>
 												)}

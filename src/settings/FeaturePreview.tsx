@@ -1,6 +1,6 @@
 import { t, useTranslation, getLocale } from "../i18n";
 import { useEffect, useRef, useState } from "react";
-import { motion } from "framer-motion";
+import { AnimatePresence, motion } from "framer-motion";
 import {
 	ArrowUpDown,
 	BatteryFull,
@@ -15,6 +15,7 @@ import {
 	Sun,
 	Volume2
 } from "lucide-react";
+import { Gamepad2 } from "lucide-react";
 import { EdgeSurface } from "../components/EdgeSurface";
 import { DeviceArt, DeviceArtDefs } from "../devices/DeviceArt";
 import type { useSettings } from "./useSettings";
@@ -35,7 +36,8 @@ type Feature =
 	| "music"
 	| "dock"
 	| "volume"
-	| "brightness";
+	| "brightness"
+	| "game";
 
 function getFEATURES(): Partial<
 	Record<SettingsTab, { id: Feature; label: string; description: string }[]>
@@ -84,6 +86,13 @@ function getFEATURES(): Partial<
 				description: t("ui.featurePreview.theBloomDockRisesFromTheBottomEdge")
 			}
 		],
+		game: [
+			{
+				id: "game",
+				label: t("ui.gameTab.previewLabel"),
+				description: t("ui.gameTab.previewDesc")
+			}
+		],
 		overlays: [
 			{
 				id: "volume",
@@ -103,6 +112,56 @@ interface FeaturePreviewProps {
 	tab: SettingsTab;
 	settings: Settings;
 	focus: string;
+}
+
+/** The game mode notice, turning on and then off, as the notch shows it. */
+function GamePreview({ settings, runId }: { settings: Settings; runId: number }) {
+	useTranslation();
+	const [on, setOn] = useState(true);
+	useEffect(() => {
+		setOn(true);
+		const timer = setTimeout(() => setOn(false), 2200);
+		return () => clearTimeout(timer);
+	}, [runId]);
+	const alpha = (100 - settings.notchTransparency) / 100;
+	return (
+		<motion.div
+			className="bloom settings-preview-notch"
+			initial={{ y: -80, opacity: 0, width: 140, height: 36 }}
+			animate={{ y: 0, opacity: settings.gameModeEnabled ? 1 : 0.4, width: 236, height: 36 }}
+			transition={{ type: "spring", stiffness: 450, damping: 32 }}
+			style={
+				{
+					"--notch-bg": `rgb(from var(--bloom-bg, rgba(0, 0, 0, 0.8)) r g b / ${alpha})`
+					// CSS custom properties aren't part of motion's style type.
+				} as any
+			}
+		>
+			<EdgeSurface edge="top" flares />
+			<AnimatePresence mode="wait">
+				<motion.div
+					key={`${runId}-${on}`}
+					initial={{ opacity: 0, scale: 0.9, filter: "blur(6px)" }}
+					animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
+					exit={{ opacity: 0, scale: 1.04, filter: "blur(6px)" }}
+					transition={{ type: "spring", stiffness: 420, damping: 30 }}
+					className={`power-pulse-content game-toast ${on ? "on" : "off"}`}
+				>
+					<motion.span
+						className="game-toast-icon"
+						initial={{ scale: 0.3, rotate: on ? -25 : 25 }}
+						animate={{ scale: 1, rotate: 0 }}
+						transition={{ type: "spring", stiffness: 520, damping: 14, delay: 0.05 }}
+					>
+						<Gamepad2 size={16} strokeWidth={2} />
+					</motion.span>
+					<span className="label game-toast-label">
+						{on ? t("ui.gameTab.toastOn") : t("ui.gameTab.toastOff")}
+					</span>
+				</motion.div>
+			</AnimatePresence>
+		</motion.div>
+	);
 }
 
 function NotchPreview({
@@ -128,7 +187,8 @@ function NotchPreview({
 		(localStorage.getItem("bloom-media-visualizer-enabled") ??
 			localStorage.getItem("bloom-visualizer-enabled")) !== "false";
 	const albumArtEnabled = localStorage.getItem("bloom-media-album-art-enabled") !== "false";
-	const isPeek = feature === "resting" && settings.notchMode === "peek";
+	const isPeek =
+		feature === "resting" && settings.notchMode === "smart" && settings.notchHideOnDesktop;
 	const widgets =
 		feature === "resting" ? [...settings.statusWidgets.left, ...settings.statusWidgets.right] : [];
 	const width = isDevice
@@ -227,6 +287,16 @@ function NotchPreview({
 				}}
 				transition={{ type: "spring", stiffness: 450, damping: 32 }}
 				onClick={isMusic && !musicOpen ? () => setMusicOpen(true) : undefined}
+				// The notch's own opacity (Settings > Appearance), as on screen.
+				style={
+					{
+						"--notch-bg": `rgb(from var(${musicOpen && isMusic ? "--bloom-bg-expanded" : "--bloom-bg"}, rgba(0, 0, 0, 0.8)) r g b / ${Math.min(
+							1,
+							(100 - settings.notchTransparency) / 100 + (musicOpen && isMusic ? 0.12 : 0)
+						)})`
+						// CSS custom properties aren't part of motion's style type.
+					} as any
+				}
 			>
 				<EdgeSurface edge="top" flares />
 				{isMusic && musicOpen ? (
@@ -510,15 +580,22 @@ function previewDescription(feature: Feature, settings: Settings, fallback: stri
 		case "theme":
 			return t("preview.theme", {
 				theme: t("preview.themes." + settings.themeMode),
-				opacity: Math.round(settings.themeOpacity * 100),
+				notch: 100 - settings.notchTransparency,
+				dock: 100 - settings.dockTransparency,
+				menus: Math.round((1 - settings.themeOpacity) * 100),
 				scale: Math.round(settings.scale * 100),
 				corners: flag(settings.cornersEnabled)
 			});
 		case "resting":
 			return t("preview.resting", {
-				mode: mode(settings.notchMode),
-				visibility:
+				mode:
 					settings.notchMode === "fixed"
+						? t("settings.notch.modeFixed")
+						: settings.notchMode === "overlay"
+							? t("settings.notch.modeOverlay")
+							: t("settings.notch.modeSmart"),
+				visibility:
+					settings.notchMode === "fixed" || settings.notchMode === "overlay"
 						? t("ui.featurePreview.alwaysVisible")
 						: t("preview.edgeDelay", { delay: settings.notchEdgeDelay }),
 				weather: settings.weatherEnabled
@@ -559,6 +636,14 @@ function previewDescription(feature: Feature, settings: Settings, fallback: stri
 				enabled: flag(settings.brightnessOverlayEnabled),
 				edge: flag(settings.brightnessEdgeEnabled)
 			});
+		case "game":
+			return settings.gameModeEnabled
+				? t("preview.game", {
+						hotkey: settings.gameModeHotkey.split("+").join(" + "),
+						sound: flag(settings.gameSound),
+						saver: flag(settings.gameSaver)
+					})
+				: t("preview.gameOff");
 		default:
 			return fallback;
 	}
@@ -627,6 +712,11 @@ export function FeaturePreview({ tab, settings, focus }: FeaturePreviewProps) {
 				"show-background-apps": "dock",
 				"icon-only": "dock",
 				"task-view": "dock",
+				"tray-button": "dock",
+				"show-desktop": "dock",
+				"dock-icon-size": "dock",
+				"dock-tone": "dock",
+				"dock-opacity": "dock",
 				"app-separator": "dock",
 				"win-number-shortcuts": "dock",
 				"adaptive-mode": "dock",
@@ -746,6 +836,7 @@ export function FeaturePreview({ tab, settings, focus }: FeaturePreviewProps) {
 						{tab === "appearance" && <PreviewDock settings={settings} revealed={revealed} />}
 						{tab === "dock" && <PreviewDock settings={settings} revealed={revealed} />}
 						{tab === "overlays" && <OverlayPreview feature={selected.id} settings={settings} />}
+						{tab === "game" && <GamePreview settings={settings} runId={replay} />}
 					</div>
 					<p className="feature-preview-description">
 						{previewDescription(selected.id, settings, selected.description)}

@@ -13,25 +13,41 @@ import {
 	Archive,
 	Headphones,
 	SlidersHorizontal,
+	Monitor,
+	EyeOff,
+	Smartphone,
 	X
 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { SettingRow } from "./SettingRow";
 import { StatusWidgetConfig } from "../components/StatusWidgetConfig";
 import type { WidgetConfig } from "./types";
-import type { NotchPanelChoice } from "./useSettings";
 
-/** The notch's panels, in the order the notch cycles through them. */
-const PANEL_CHOICES: readonly (readonly [NotchPanelChoice, string])[] = [
-	["calendar", "Calendar"],
-	["command-center", "Command Center"],
-	["devices", "Connected devices"]
-];
+interface NotchMonitorInfo {
+	/** Windows' device name, e.g. "\\.\DISPLAY2". */
+	id: string;
+	label: string;
+	index: number;
+	width: number;
+	height: number;
+	primary: boolean;
+}
 
 interface NotchTabProps {
 	notchMode: string;
 	setNotchModeValue: (mode: string) => void;
 	notchEdgeDelay: number;
 	handleNotchEdgeDelayChange: (val: number) => void;
+	notchHideOnDesktop: boolean;
+	toggleNotchHideOnDesktop: () => void;
+	notchPeekAlerts: boolean;
+	toggleNotchPeekAlerts: () => void;
+	notchCornerSide: "left" | "right";
+	changeNotchCornerSide: (side: "left" | "right") => void;
+	notchMonitor: string;
+	changeNotchMonitor: (id: string) => void;
 	calendarMondayFirst: boolean;
 	toggleCalendarMondayFirst: () => void;
 	calendarEnabled: boolean;
@@ -41,10 +57,6 @@ interface NotchTabProps {
 	devicesPanelEnabled: boolean;
 	toggleDevicesPanel: () => void;
 	enabledPanelCount: number;
-	notchRememberPanel: boolean;
-	toggleNotchRememberPanel: () => void;
-	notchDefaultPanel: NotchPanelChoice;
-	changeNotchDefaultPanel: (panel: NotchPanelChoice) => void;
 	timerSoundEnabled: boolean;
 	toggleTimerSound: () => void;
 	musicModeEnabled: boolean;
@@ -52,6 +64,8 @@ interface NotchTabProps {
 	musicCompactNotch: boolean;
 	toggleMusicCompactNotch: () => void;
 	shelfPersist: boolean;
+	shareDownloadMinutes: number;
+	handleShareDownloadMinutesChange: (val: number) => void;
 	toggleShelfPersist: () => void;
 	mediaLayout: "classic" | "compact";
 	toggleMediaLayout: (layout: "classic" | "compact") => void;
@@ -84,6 +98,14 @@ export function NotchTab({
 	setNotchModeValue,
 	notchEdgeDelay,
 	handleNotchEdgeDelayChange,
+	notchHideOnDesktop,
+	toggleNotchHideOnDesktop,
+	notchPeekAlerts,
+	toggleNotchPeekAlerts,
+	notchCornerSide,
+	changeNotchCornerSide,
+	notchMonitor,
+	changeNotchMonitor,
 	calendarMondayFirst,
 	toggleCalendarMondayFirst,
 	calendarEnabled,
@@ -93,10 +115,6 @@ export function NotchTab({
 	devicesPanelEnabled,
 	toggleDevicesPanel,
 	enabledPanelCount,
-	notchRememberPanel,
-	toggleNotchRememberPanel,
-	notchDefaultPanel,
-	changeNotchDefaultPanel,
 	timerSoundEnabled,
 	toggleTimerSound,
 	musicModeEnabled,
@@ -104,6 +122,8 @@ export function NotchTab({
 	musicCompactNotch,
 	toggleMusicCompactNotch,
 	shelfPersist,
+	shareDownloadMinutes,
+	handleShareDownloadMinutesChange,
 	toggleShelfPersist,
 	mediaLayout,
 	toggleMediaLayout,
@@ -126,12 +146,22 @@ export function NotchTab({
 	handleWidgetsChange
 }: NotchTabProps) {
 	useTranslation();
-	const panelOn: Record<NotchPanelChoice, boolean> = {
-		calendar: calendarEnabled,
-		"command-center": controlsPanelEnabled,
-		devices: devicesPanelEnabled
-	};
-	const firstPanelOn = PANEL_CHOICES.find(([panel]) => panelOn[panel])?.[0] ?? "command-center";
+	// The connected displays, for choosing where the notch appears.
+	const [monitors, setMonitors] = useState<NotchMonitorInfo[]>([]);
+	useEffect(() => {
+		invoke<NotchMonitorInfo[]>("list_monitors")
+			.then(setMonitors)
+			.catch(() => setMonitors([]));
+	}, []);
+	// While the hidden notch's light travels to the other corner, the choice
+	// stays locked until it lands.
+	const [cornerMoving, setCornerMoving] = useState(false);
+	useEffect(() => {
+		const unlisten = listen<boolean>("notch-corner-moving", (e) => setCornerMoving(!!e.payload));
+		return () => {
+			unlisten.then((fn) => fn()).catch(() => {});
+		};
+	}, []);
 	// The notch needs at least one panel, so the last one on stays on.
 	const isLastPanel = (on: boolean) => on && enabledPanelCount <= 1;
 	const lastPanelTitle = (on: boolean) =>
@@ -145,43 +175,116 @@ export function NotchTab({
 					previewId="notch-behavior"
 					icon={PanelTop}
 					label={t("settings.notch.behavior")}
-					desc={t("settings.notch.behaviorDesc")}
+					desc={
+						notchMode === "fixed"
+							? t("settings.notch.modeFixedDesc")
+							: notchMode === "overlay"
+								? t("settings.notch.modeOverlayDesc")
+								: t("settings.notch.modeSmartDesc")
+					}
 				>
 					<select
 						className="settings-select"
-						value={notchMode}
+						value={notchMode === "fixed" || notchMode === "overlay" ? notchMode : "smart"}
 						onChange={(e) => setNotchModeValue(e.target.value)}
 					>
-						<option value="fixed">{t("common.behavior.fixed")}</option>
-						<option value="smart">{t("common.behavior.smart")}</option>
-						<option value="peek">{t("common.behavior.peek")}</option>
+						<option value="fixed">{t("settings.notch.modeFixed")}</option>
+						<option value="overlay">{t("settings.notch.modeOverlay")}</option>
+						<option value="smart">{t("settings.notch.modeSmart")}</option>
 					</select>
 				</SettingRow>
 
-				{notchMode !== "fixed" && (
-					<SettingRow
-						previewId="peek-delay"
-						icon={Timer}
-						label={t("settings.notch.peekDelay")}
-						desc={
-							notchEdgeDelay === 0
-								? t("settings.notch.peekInstant")
-								: t("ui.notchTab.restOnTheTopEdgeForNotchedgedelayMsToReveal", {
-										notchEdgeDelay: notchEdgeDelay
-									})
-						}
-					>
-						<input
-							type="range"
-							min="0"
-							max="800"
-							step="50"
-							value={notchEdgeDelay}
-							onChange={(e) => handleNotchEdgeDelayChange(parseInt(e.target.value))}
-							className="settings-slider"
-						/>
-					</SettingRow>
+				{notchMode !== "fixed" && notchMode !== "overlay" && (
+					<>
+						<SettingRow
+							previewId="peek-delay"
+							icon={Timer}
+							label={t("settings.notch.peekDelay")}
+							desc={
+								notchEdgeDelay === 0
+									? t("settings.notch.peekInstant")
+									: t("ui.notchTab.restOnTheTopEdgeForNotchedgedelayMsToReveal", {
+											notchEdgeDelay: notchEdgeDelay
+										})
+							}
+						>
+							<input
+								type="range"
+								min="0"
+								max="800"
+								step="50"
+								value={notchEdgeDelay}
+								onChange={(e) => handleNotchEdgeDelayChange(parseInt(e.target.value))}
+								className="settings-slider"
+							/>
+						</SettingRow>
+
+						<SettingRow
+							previewId="notch-behavior"
+							icon={EyeOff}
+							label={t("settings.notch.hideDesktop")}
+							desc={t("settings.notch.hideDesktopDesc")}
+						>
+							<label className="toggle-switch">
+								<input
+									type="checkbox"
+									checked={notchHideOnDesktop}
+									onChange={toggleNotchHideOnDesktop}
+								/>
+								<span className="slider"></span>
+							</label>
+						</SettingRow>
+
+						<SettingRow
+							previewId="notch-behavior"
+							icon={BellRing}
+							label={t("settings.notch.peekAlerts")}
+							desc={t("settings.notch.peekAlertsDesc")}
+						>
+							<label className="toggle-switch">
+								<input type="checkbox" checked={notchPeekAlerts} onChange={toggleNotchPeekAlerts} />
+								<span className="slider"></span>
+							</label>
+						</SettingRow>
+					</>
 				)}
+
+				<SettingRow
+					previewId="notch-behavior"
+					icon={Monitor}
+					label={t("ui.notchTab.display")}
+					desc={t("ui.notchTab.displayDesc")}
+				>
+					<select
+						className="settings-select"
+						value={monitors.some((m) => m.id === notchMonitor) ? notchMonitor : ""}
+						onChange={(e) => changeNotchMonitor(e.target.value)}
+					>
+						{monitors.length === 0 && <option value="">{t("ui.notchTab.primaryDisplay")}</option>}
+						{monitors.map((m) => (
+							<option key={m.id} value={m.primary ? "" : m.id}>
+								{`${m.label || t("ui.notchTab.displayN", { n: m.index })} · ${m.width}×${m.height}${m.primary ? ` (${t("ui.notchTab.primary")})` : ""}`}
+							</option>
+						))}
+					</select>
+				</SettingRow>
+
+				<SettingRow
+					previewId="notch-behavior"
+					icon={PanelTop}
+					label={t("ui.notchTab.cornerSide")}
+					desc={t("ui.notchTab.cornerSideDesc")}
+				>
+					<select
+						className="settings-select"
+						value={notchCornerSide}
+						disabled={cornerMoving}
+						onChange={(e) => changeNotchCornerSide(e.target.value === "right" ? "right" : "left")}
+					>
+						<option value="left">{t("ui.notchTab.topLeft")}</option>
+						<option value="right">{t("ui.notchTab.topRight")}</option>
+					</select>
+				</SettingRow>
 			</div>
 
 			<div className="setting-group-label">{t("ui.notchTab.panels")}</div>
@@ -268,43 +371,6 @@ export function NotchTab({
 						<span className="slider"></span>
 					</label>
 				</SettingRow>
-
-				<SettingRow
-					previewId="remember-last-panel"
-					icon={PanelTop}
-					label={t("ui.notchTab.rememberLastPanel")}
-					desc={t("ui.notchTab.reopenThePanelYouLastUsedTurnOffToChoose")}
-				>
-					<label className="toggle-switch">
-						<input
-							type="checkbox"
-							checked={notchRememberPanel}
-							onChange={toggleNotchRememberPanel}
-						/>
-						<span className="slider"></span>
-					</label>
-				</SettingRow>
-
-				{!notchRememberPanel && (
-					<SettingRow
-						previewId="default-panel"
-						icon={PanelTop}
-						label={t("ui.notchTab.defaultPanel")}
-						desc={t("ui.notchTab.openThisPanelWhenYouClickTheNotch")}
-					>
-						<select
-							className="settings-select"
-							value={panelOn[notchDefaultPanel] ? notchDefaultPanel : firstPanelOn}
-							onChange={(e) => changeNotchDefaultPanel(e.target.value as NotchPanelChoice)}
-						>
-							{PANEL_CHOICES.map(([panel, label]) => (
-								<option key={panel} value={panel} disabled={!panelOn[panel]}>
-									{label}
-								</option>
-							))}
-						</select>
-					</SettingRow>
-				)}
 			</div>
 
 			<div className="setting-group-label">{t("ui.dockExtras.music")}</div>
@@ -404,12 +470,30 @@ export function NotchTab({
 					icon={Archive}
 					label={t("ui.notchTab.keepItems")}
 					desc={t("ui.notchTab.keepShelfItemsAfterBloomCloses")}
-					divider={false}
 				>
 					<label className="toggle-switch">
 						<input type="checkbox" checked={shelfPersist} onChange={toggleShelfPersist} />
 						<span className="slider"></span>
 					</label>
+				</SettingRow>
+
+				<SettingRow
+					previewId="keep-items"
+					icon={Smartphone}
+					label={t("ui.notchTab.shareDownloadTime")}
+					desc={t("ui.notchTab.shareDownloadTimeDesc", { minutes: shareDownloadMinutes })}
+					divider={false}
+				>
+					<input
+						type="range"
+						min="1"
+						max="60"
+						step="1"
+						value={shareDownloadMinutes}
+						onChange={(e) => handleShareDownloadMinutesChange(parseInt(e.target.value))}
+						onDoubleClick={() => handleShareDownloadMinutesChange(10)}
+						className="settings-slider"
+					/>
 				</SettingRow>
 			</div>
 

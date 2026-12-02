@@ -4,6 +4,7 @@ import fr from "./locales/fr.json";
 import es from "./locales/es.json";
 import ptBR from "./locales/pt-BR.json";
 import ptPT from "./locales/pt-PT.json";
+import nah from "./locales/nah.json";
 import { createTranslator } from "./engine";
 
 export const LOCALES = [
@@ -12,12 +13,13 @@ export const LOCALES = [
 	{ code: "fr", nativeName: "Français" },
 	{ code: "es", nativeName: "Español" },
 	{ code: "pt-BR", nativeName: "Português (Brasil)" },
-	{ code: "pt-PT", nativeName: "Português (Portugal)" }
+	{ code: "pt-PT", nativeName: "Português (Portugal)" },
+	{ code: "nah", nativeName: "Nāhuatl" }
 ] as const;
 export type LocaleCode = (typeof LOCALES)[number]["code"];
 export type LanguageSetting = "system" | LocaleCode;
 
-export const translator = createTranslator(en, { en, ru, fr, es, "pt-BR": ptBR, "pt-PT": ptPT });
+export const translator = createTranslator(en, { en, ru, fr, es, "pt-BR": ptBR, "pt-PT": ptPT, nah });
 
 function matchLocale(language: string): LocaleCode | undefined {
 	const normalized = language.trim().replace(/_/g, "-").toLowerCase();

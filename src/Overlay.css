@@ -474,3 +474,74 @@ body,
 .light-mode .brightness-notch-bar {
 	background: rgba(0, 0, 0, 0.12);
 }
+
+/* ── Alice: line-and-knob bars ──────────────────────────────────────────────
+   Like the sliders in Settings: a thin line, a white knob at the level, and
+   Alice's face on top (asleep when muted, squinting at full brightness). */
+.hud-alice {
+	display: flex;
+	flex-shrink: 0;
+	margin-bottom: 10px;
+	color: var(--bloom-text, white);
+}
+
+.volume-notch-bar,
+.brightness-notch-bar {
+	width: 14px;
+	background: linear-gradient(
+		to right,
+		transparent 6px,
+		color-mix(in srgb, var(--bloom-text, white) 22%, transparent) 6px,
+		color-mix(in srgb, var(--bloom-text, white) 22%, transparent) 8px,
+		transparent 8px
+	);
+	border-radius: 0;
+	overflow: visible;
+}
+
+.light-mode .volume-notch-bar,
+.light-mode .brightness-notch-bar {
+	background: linear-gradient(
+		to right,
+		transparent 6px,
+		rgba(0, 0, 0, 0.16) 6px,
+		rgba(0, 0, 0, 0.16) 8px,
+		transparent 8px
+	);
+}
+
+.volume-notch-fill,
+.brightness-notch-fill {
+	left: 6px;
+	width: 2px;
+	border-radius: 1px;
+}
+
+.volume-notch-fill::after,
+.brightness-notch-fill::after {
+	content: "";
+	position: absolute;
+	top: -6px;
+	left: 50%;
+	width: 12px;
+	height: 12px;
+	margin-left: -6px;
+	border-radius: 50%;
+	background: var(--bloom-text, white);
+}
+
+.brightness-notch-bar {
+	height: 108px;
+	margin-top: 4px;
+}
+
+/* Opacity of both bars (Settings > Overlays): the theme's colour at
+   --overlay-alpha. */
+@supports (color: rgb(from red r g b / alpha)) {
+	.overlay-container[data-overlay-alpha] .volume-notch-wrapper,
+	.overlay-container[data-overlay-alpha] .brightness-notch {
+		--surface-bg: rgb(
+			from var(--bloom-bg, rgba(0, 0, 0, 0.8)) r g b / clamp(0, var(--overlay-alpha, 1), 1)
+		);
+	}
+}

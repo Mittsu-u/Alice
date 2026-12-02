@@ -18,8 +18,7 @@ import "./Onboarding.css";
 function getMODES(): { value: SurfaceMode; label: string }[] {
 	return [
 		{ value: "fixed", label: t("common.behavior.fixed") },
-		{ value: "smart", label: t("common.behavior.smart") },
-		{ value: "peek", label: t("common.behavior.peek") }
+		{ value: "smart", label: t("common.behavior.smart") }
 	];
 }
 function getEXPLANATIONS() {
@@ -414,7 +413,7 @@ export function Onboarding({
 			>
 				<div className="onboarding-card" style={{ zoom: fitScale }}>
 					<div className="onboarding-watermark-clip" aria-hidden="true">
-						<img className="onboarding-watermark" src="/bloom.png" alt="" />
+						<img className="onboarding-watermark" src="/alice.png" alt="" />
 					</div>
 					<header className="onboarding-header">
 						<span>{"bloom"}</span>

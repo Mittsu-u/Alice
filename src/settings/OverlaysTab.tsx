@@ -1,4 +1,4 @@
-import { Volume2, Sun, ArrowLeftToLine, ArrowRightToLine } from "lucide-react";
+import { Volume2, Sun, ArrowLeftToLine, ArrowRightToLine, Blend } from "lucide-react";
 import { SettingRow } from "./SettingRow";
 import { t, useTranslation } from "../i18n";
 
@@ -11,6 +11,8 @@ interface OverlaysTabProps {
 	toggleBrightnessOverlay: () => void;
 	brightnessEdgeEnabled: boolean;
 	toggleBrightnessEdge: () => void;
+	overlayTransparency: number;
+	onOverlayTransparencyChange: (transparency: number) => void;
 }
 
 export function OverlaysTab({
@@ -21,7 +23,9 @@ export function OverlaysTab({
 	brightnessOverlayEnabled,
 	toggleBrightnessOverlay,
 	brightnessEdgeEnabled,
-	toggleBrightnessEdge
+	toggleBrightnessEdge,
+	overlayTransparency,
+	onOverlayTransparencyChange
 }: OverlaysTabProps) {
 	useTranslation();
 
@@ -90,6 +94,33 @@ export function OverlaysTab({
 					</SettingRow>
 				)}
 			</div>
+
+			{(volumeOverlayEnabled || brightnessOverlayEnabled) && (
+				<>
+					<div className="setting-group-label">{t("settings.overlays.look")}</div>
+					<div className="setting-group">
+						{/* Both bars at once; 100% is solid. Stored as transparency. */}
+						<SettingRow
+							previewId="volume-hud"
+							icon={Blend}
+							label={t("settings.overlays.opacity")}
+							desc={t("settings.appearance.opacityPercentDesc", { percent: 100 - overlayTransparency })}
+							divider={false}
+						>
+							<input
+								type="range"
+								min="0"
+								max="100"
+								step="5"
+								value={100 - overlayTransparency}
+								onChange={(e) => onOverlayTransparencyChange(100 - parseInt(e.target.value))}
+								onDoubleClick={() => onOverlayTransparencyChange(0)}
+								className="settings-slider"
+							/>
+						</SettingRow>
+					</div>
+				</>
+			)}
 		</>
 	);
 }

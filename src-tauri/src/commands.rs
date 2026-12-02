@@ -160,6 +160,13 @@ pub async fn update_dock_rect(rect: IntRect, overlap_rect: Option<IntRect>) {
 }
 
 #[tauri::command]
+pub async fn update_show_desktop_rect(rect: Option<IntRect>) {
+    if let Ok(mut r) = SHOW_DESKTOP_RECT.lock() {
+        *r = rect;
+    }
+}
+
+#[tauri::command]
 pub async fn update_notch_rect(rect: IntRect) {
     if let Ok(mut r) = NOTCH_RECT.lock() {
         *r = Some(rect);
@@ -508,16 +515,8 @@ pub async fn change_notch_mode(app: AppHandle, mode: String) {
                 }
             });
         }
-        // Reposition window to span the full primary monitor so CSS justify-content:center works
-        if let Ok(Some(monitor)) = main_win.primary_monitor() {
-            let m_pos = monitor.position();
-            let m_size = monitor.size();
-            let scale = monitor.scale_factor();
-            let bloom_scale = crate::utils::get_bloom_scale(&app);
-            let target_height = (420.0 * bloom_scale * scale) as u32;
-            let _ = main_win.set_position(tauri::PhysicalPosition::new(m_pos.x, m_pos.y));
-            let _ = main_win.set_size(tauri::PhysicalSize::new(m_size.width, target_height));
-        }
+        // Span the full width of the notch's display so CSS justify-content:center works
+        crate::services::position_main_window(&app);
 
         let current = CURRENT_NOTCH_OVERLAP.load(Ordering::Relaxed);
         if current != -1 {
@@ -708,7 +707,11 @@ fn is_bloom_launch_target(target: &str, identifier: &str) -> bool {
         || target.eq_ignore_ascii_case(identifier)
         || std::path::Path::new(target)
             .file_name()
-            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("bloom.exe"))
+            .is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.eq_ignore_ascii_case(crate::utils::own_exe_name())
+                    || name.eq_ignore_ascii_case("bloom.exe")
+            })
 }
 
 /// Launches another instance of an app instead of focusing an existing window.
@@ -1336,6 +1339,65 @@ pub(crate) fn shell_app_name(aumid: &str) -> Option<String> {
     Some(name)
 }
 
+/// The icon cache's file. Versioned: v2 holds sharper executable icons;
+/// the 32 px ones cached before are ignored and re-extracted.
+const ICON_CACHE_FILE: &str = "icons_cache_v2.json";
+
+/// Processes whose window shows the hosted app's icon while their own file
+/// icon is a generic runtime's; their windows keep the window icon.
+fn is_generic_host_process(path: &str) -> bool {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        name.as_str(),
+        "java.exe"
+            | "javaw.exe"
+            | "python.exe"
+            | "pythonw.exe"
+            | "rundll32.exe"
+            | "dllhost.exe"
+            | "mmc.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "applicationframehost.exe"
+    )
+}
+
+/// An executable's (or any file's) icon at 96 px, through the shell's
+/// image factory. `SHGetFileInfoW` and window icons stop at 32 px, which the
+/// dock then upscales to its 28 px at the display scale and shows blurred.
+fn icon_from_shell_path(path: &str) -> Option<String> {
+    unsafe {
+        use windows::Win32::Foundation::SIZE;
+        use windows::Win32::UI::Shell::{
+            IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK,
+            SIIGBF_ICONONLY,
+        };
+        if path.is_empty() || !std::path::Path::new(path).exists() {
+            return None;
+        }
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(windows::core::PCWSTR(wide.as_ptr()), None).ok()?;
+        // 96 px covers the dock's 28 px icons up to 300% display scaling and
+        // keeps the cache small; the shell scales the best icon it has.
+        let hbitmap = factory
+            .GetImage(
+                SIZE { cx: 96, cy: 96 },
+                SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_BIGGERSIZEOK.0),
+            )
+            .ok()?;
+        if hbitmap.0.is_null() {
+            return None;
+        }
+        let result = crate::utils::hbitmap_to_base64(hbitmap);
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(hbitmap.into());
+        result
+    }
+}
+
 /// Resolves the icon of a shell application id (Store/UWP/packaged PWA) through
 /// `shell:AppsFolder`. `SHGetFileInfoW` cannot handle these; `IShellItemImageFactory` can.
 fn icon_from_aumid(aumid: &str) -> Option<String> {
@@ -1740,7 +1802,7 @@ pub fn schedule_icon_cache_save(app: AppHandle) {
         let last = LAST_ICON_SAVE_REQUEST.load(Ordering::Relaxed);
         if now == last || crate::utils::get_now_ms() - last >= 950 {
             if let Ok(dir) = app.path().app_config_dir() {
-                let cache_path = dir.join("icons_cache.json");
+                let cache_path = dir.join(ICON_CACHE_FILE);
                 if let Some(c) = crate::state::ICON_CACHE.get() {
                     let snapshot = if let Ok(lock) = c.lock() {
                         serde_json::to_string(&*lock).unwrap_or_default()
@@ -1767,7 +1829,7 @@ pub async fn get_app_icon(
     hwnd: Option<isize>,
 ) -> Result<Option<String>, String> {
     let cache_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let cache_path = cache_dir.join("icons_cache.json");
+    let cache_path = cache_dir.join(ICON_CACHE_FILE);
     let cache_key = get_cache_key(&path, name.as_deref());
 
     // Strategy 0: Check for custom icon first
@@ -1882,6 +1944,15 @@ pub async fn get_app_icon(
                 }
             }
 
+            // An ordinary process's own file icon is the same picture as its
+            // window's, but available above the window icon's 32 px.
+            if !is_browser_host_process(&path_owned) && !is_generic_host_process(&path_owned) {
+                if let Some(icon) = icon_from_shell_path(&path_owned) {
+                    CoUninitialize();
+                    return Some(icon);
+                }
+            }
+
             let h_hwnd = HWND(h as *mut _);
 
             let mut h_icon = windows::Win32::UI::WindowsAndMessaging::HICON(GetClassLongPtrW(
@@ -1975,6 +2046,10 @@ pub async fn get_app_icon(
                 if let Some(aumid) = extract_arg(&args, "shell:AppsFolder\\") {
                     icon_data = icon_from_aumid(&aumid);
                 }
+            }
+
+            if icon_data.is_none() {
+                icon_data = icon_from_shell_path(&actual_path);
             }
 
             if icon_data.is_none() {
@@ -2162,7 +2237,7 @@ pub async fn load_pinned_apps(app: AppHandle) -> Vec<AppInfo> {
 #[tauri::command]
 pub async fn clear_icon_cache(app: AppHandle) -> Result<(), String> {
     let cache_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let cache_path = cache_dir.join("icons_cache.json");
+    let cache_path = cache_dir.join(ICON_CACHE_FILE);
     let _ = std::fs::remove_file(&cache_path);
     if let Some(c) = ICON_CACHE.get() {
         if let Ok(mut lock) = c.lock() {
@@ -3028,11 +3103,16 @@ unsafe fn friendly_process_name_uncached(path: &str) -> String {
         }
 
         let chars = std::slice::from_raw_parts(value_ptr as *const u16, value_len as usize);
-        let description = String::from_utf16_lossy(chars)
-            .trim_end_matches('\0')
-            .trim()
-            .to_string();
-        if !description.is_empty() {
+        // Some files (Spotify's) report the length in bytes, so the slice runs
+        // past the string into the next entry ("Spotify\0\0FileV..."): stop at
+        // the first terminator, and skip a description with odd characters.
+        let end = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
+        let description = String::from_utf16_lossy(&chars[..end]).trim().to_string();
+        if !description.is_empty()
+            && !description
+                .chars()
+                .any(|c| c.is_control() || c == '\u{FFFD}')
+        {
             return description;
         }
     }
@@ -3336,8 +3416,11 @@ pub fn save_setting(app: AppHandle, key: String, value: serde_json::Value) -> Re
         serde_json::json!({ "key": &key, "value": &settings[&key] }),
     );
 
-    if key == "bloom-scale" {
+    if key == "bloom-scale" || key == "bloom-dock-icon-size" {
         re_register_appbars(&app, &settings);
+    }
+    if key == "bloom-notch-monitor" {
+        crate::services::reconcile_main_appbar(&app);
     }
     Ok(())
 }
@@ -3399,7 +3482,10 @@ pub async fn capture_window_thumbnail(
             } else {
                 None
             };
-            return cached_img.map(|img| (img, focus_time));
+            // A window minimized before Bloom started has never been seen, so
+            // it has no picture yet. Report it with an empty image: the dock
+            // shows a card with the app's icon, still with its close button.
+            return Some((cached_img.unwrap_or_default(), focus_time));
         }
 
         let result = crate::utils::capture_hwnd_to_base64(hwnd, max_width, max_height);
@@ -3408,7 +3494,9 @@ pub async fn capture_window_thumbnail(
             crate::services::cache_thumbnail(hwnd_key, img.clone());
         }
 
-        result.map(|img| (img, focus_time))
+        // Some windows can't be captured (protected content); they still get
+        // a card, with the icon in place of the picture.
+        Some((result.unwrap_or_default(), focus_time))
     })
     .await
     .map_err(|e| e.to_string())
@@ -3901,8 +3989,8 @@ pub async fn export_settings_to_file(
         app.dialog()
             .file()
             .set_parent(&window)
-            .set_title("Export Bloom Settings")
-            .set_file_name("bloom-settings.json")
+            .set_title("Export Alice Settings")
+            .set_file_name("alice-settings.json")
             .add_filter("JSON", &["json"])
             .blocking_save_file()
     })
@@ -3932,7 +4020,7 @@ pub async fn import_settings_from_file(
             app.dialog()
                 .file()
                 .set_parent(&window)
-                .set_title("Import Bloom Settings")
+                .set_title("Import Alice Settings")
                 .add_filter("JSON", &["json"])
                 .blocking_pick_file()
         }
@@ -4565,6 +4653,198 @@ pub async fn get_tray_apps() -> Vec<crate::tray::TrayApp> {
         .unwrap_or_default()
 }
 
+/// The dock's "Show desktop" strip: Win+D, which Explorer toggles, so a second
+/// press brings the windows back exactly as the taskbar's corner strip does.
+#[tauri::command]
+pub fn show_desktop() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        VIRTUAL_KEY, VK_LWIN,
+    };
+    let key = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let d = VIRTUAL_KEY(0x44);
+    let inputs = [
+        key(VK_LWIN, KEYBD_EVENT_FLAGS(0)),
+        key(d, KEYBD_EVENT_FLAGS(0)),
+        key(d, KEYEVENTF_KEYUP),
+        key(VK_LWIN, KEYEVENTF_KEYUP),
+    ];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// The current media session's app as a lowercase name ("spotify", "msedge"),
+/// so the dock can offer media controls in that app's window preview.
+#[tauri::command]
+pub async fn media_source_name() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+        let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .and_then(|op| op.join())
+            .ok()?;
+        let id = mgr
+            .GetCurrentSession()
+            .ok()?
+            .SourceAppUserModelId()
+            .ok()?
+            .to_string()
+            .to_lowercase();
+        // "Spotify.exe", or a packaged app's "Family_hash!App".
+        let tail = id.rsplit('!').next().unwrap_or(&id);
+        let stem = tail.trim_end_matches(".exe");
+        let name = stem.rsplit(['\\', '/']).next().unwrap_or(stem).to_string();
+        (!name.is_empty()).then_some(name)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Starts passing files to and from a phone (or updates the files offered)
+/// and returns the address for the QR code. See phone_share.rs.
+#[tauri::command]
+pub fn phone_share_start(
+    app: AppHandle,
+    files: Vec<String>,
+) -> Result<crate::phone_share::ShareInfo, String> {
+    crate::phone_share::start(&app, files)
+}
+
+#[tauri::command]
+pub fn phone_share_update(files: Vec<String>) {
+    crate::phone_share::update(files);
+}
+
+/// Saves a shelf file to Downloads (progress arrives as `shelf-download`).
+#[tauri::command]
+pub fn shelf_save_to_downloads(app: AppHandle, path: String) -> Result<(), String> {
+    crate::phone_share::save_to_downloads(&app, path)
+}
+
+/// Ends sharing; the phone keeps a few minutes to download the files.
+#[tauri::command]
+pub fn phone_share_end(app: AppHandle) {
+    crate::phone_share::end(&app);
+}
+
+#[tauri::command]
+pub fn phone_share_stop() {
+    crate::phone_share::stop();
+}
+
+#[derive(serde::Serialize)]
+pub struct MonitorInfo {
+    /// Windows' device name ("\\\\.\\DISPLAY2"), the value saved as `bloom-notch-monitor`.
+    pub id: String,
+    /// The monitor's model, or empty when Windows only knows a generic name.
+    pub label: String,
+    /// 1-based position in Windows' list, for naming unlabeled displays.
+    pub index: usize,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// The connected displays, for choosing which one the notch appears on.
+#[tauri::command]
+pub fn list_monitors(app: AppHandle) -> Vec<MonitorInfo> {
+    let primary = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .and_then(|m| m.name().cloned());
+    let Ok(monitors) = app.available_monitors() else {
+        return Vec::new();
+    };
+    monitors
+        .iter()
+        .enumerate()
+        .map(|(index, monitor)| {
+            let id = monitor.name().cloned().unwrap_or_default();
+            let size = monitor.size();
+            let label = display_model_name(&id).unwrap_or_default();
+            MonitorInfo {
+                primary: primary.as_deref() == Some(id.as_str()),
+                id,
+                label,
+                index: index + 1,
+                width: size.width,
+                height: size.height,
+            }
+        })
+        .collect()
+}
+
+/// The monitor's model as Windows lists it ("DELL U2419H"), from the
+/// display adapter's device name; None for the generic driver's name.
+fn display_model_name(device: &str) -> Option<String> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
+    if device.is_empty() {
+        return None;
+    }
+    let device_w: Vec<u16> = device.encode_utf16().chain(Some(0)).collect();
+    let mut info = DISPLAY_DEVICEW {
+        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    let found = unsafe {
+        EnumDisplayDevicesW(windows::core::PCWSTR(device_w.as_ptr()), 0, &mut info, 0).as_bool()
+    };
+    if !found {
+        return None;
+    }
+    let len = info
+        .DeviceString
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.DeviceString.len());
+    let name = String::from_utf16_lossy(&info.DeviceString[..len])
+        .trim()
+        .to_string();
+    let generic = name.is_empty()
+        || name.to_lowercase().contains("generic")
+        || name.to_lowercase().contains("genérico")
+        || name.to_lowercase().contains("pnp");
+    if generic {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+#[tauri::command]
+pub async fn list_audio_outputs() -> Result<Vec<crate::audio_outputs::AudioOutput>, String> {
+    tauri::async_runtime::spawn_blocking(crate::audio_outputs::list)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn set_default_audio_output(id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || crate::audio_outputs::set_default(&id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_tray_icons() -> Vec<crate::tray::TrayIconEntry> {
+    tauri::async_runtime::spawn_blocking(crate::tray::enumerate_icons)
+        .await
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 pub async fn show_tray_context_menu(tray_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || crate::tray::interact(&tray_id, true))
@@ -4626,20 +4906,38 @@ pub async fn open_system_action(action: SystemAction) -> Result<(), String> {
                 "shell:::{3080F90E-D7AD-11D9-BD98-0000947B0257}".into(),
             ),
         };
-        let file: Vec<u16> = file.encode_utf16().chain(Some(0)).collect();
-        let args: Vec<u16> = args.encode_utf16().chain(Some(0)).collect();
-        let result = ShellExecuteW(
-            None,
-            windows::core::w!("open"),
-            windows::core::PCWSTR(file.as_ptr()),
-            windows::core::PCWSTR(args.as_ptr()),
-            windows::core::PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-        if result.0 as usize <= 32 {
-            Err("Windows could not open this system tool.".into())
-        } else {
+        // ShellExecute needs COM on its thread to show the UAC prompt Task
+        // Manager and the MMC tools ask for; without it they can fail silently.
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let launch = |file: &str, args: &str| -> bool {
+            let file: Vec<u16> = file.encode_utf16().chain(Some(0)).collect();
+            let args: Vec<u16> = args.encode_utf16().chain(Some(0)).collect();
+            let result = ShellExecuteW(
+                None,
+                windows::core::w!("open"),
+                windows::core::PCWSTR(file.as_ptr()),
+                windows::core::PCWSTR(args.as_ptr()),
+                windows::core::PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            result.0 as usize > 32
+        };
+        let mut opened = launch(&file, &args);
+        // Explorer starts it as the shell would (Win+X, the taskbar's menu)
+        // when Bloom can't, e.g. when Bloom itself runs elevated.
+        if !opened && matches!(action, SystemAction::TaskManager) {
+            opened = launch("explorer.exe", &file);
+        }
+        if com {
+            CoUninitialize();
+        }
+        if opened {
             Ok(())
+        } else {
+            Err("Windows could not open this system tool.".into())
         }
     })
     .await

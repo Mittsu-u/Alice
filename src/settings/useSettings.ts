@@ -11,12 +11,13 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, emit } from "@tauri-apps/api/event";
 import { enable, disable, isEnabled } from "@tauri-apps/plugin-autostart";
-import { getVersion } from "@tauri-apps/api/app";
+import { getName, getVersion } from "@tauri-apps/api/app";
 import type { UpdateCheckResult } from "../updater";
 import { useSettingsSync } from "../hooks/useSettingsSync";
 import { reloadIfMirrorWasStale } from "../hooks/settingsMirror";
 import { hexToHsl } from "../theme";
 import { waitForPendingSaves } from "./pendingSaves";
+import { DEFAULT_OVERLAY_TRANSPARENCY, readTransparency } from "../transparency";
 import {
 	addCustomFolder,
 	removeCustomFolder,
@@ -48,6 +49,11 @@ export function useSettings() {
 	);
 	const saveQueue = useRef<Promise<void>>(Promise.resolve());
 	const saveFailed = useRef(false);
+	// When each key was last changed from this window. A save comes back as a
+	// "settings-changed" event a moment later; while a slider is dragged those
+	// echoes carry older values and would throw the thumb back, so they are
+	// ignored for a short while.
+	const localEditAt = useRef<Record<string, number>>({});
 	const flushPendingSaves = useCallback(async () => {
 		await waitForPendingSaves(() => saveQueue.current);
 		return !saveFailed.current;
@@ -164,17 +170,141 @@ export function useSettings() {
 		// "smart" is the fresh-install default — keep in step with App.tsx,
 		// Dock.tsx, and the backend fallback in commands.rs.
 		const raw = localStorage.getItem("bloom-dock-mode") || "smart";
-		return raw === "auto-hide" ? "smart" : raw;
+		return raw === "auto-hide" || raw === "peek" ? "smart" : raw;
+	});
+	// The dock's "^" button for notification-area icons; on unless turned off.
+	const [dockTrayButton, setDockTrayButton] = useState(
+		() => localStorage.getItem("bloom-dock-tray-button") !== "false"
+	);
+	const [dockIconSize, setDockIconSize] = useState(() => {
+		const val = localStorage.getItem("bloom-dock-icon-size");
+		return val !== null ? parseInt(val) : 28;
+	});
+	// The taskbar's "Show desktop" strip at the dock's right end; on by default.
+	const [dockShowDesktop, setDockShowDesktop] = useState(
+		() => localStorage.getItem("bloom-dock-show-desktop") !== "false"
+	);
+	// Dock-only adjustments on top of the theme: tone -50 (darker) to 50
+	// (lighter), opacity 40% to 160% of the theme's.
+	const [dockTone, setDockTone] = useState(() => {
+		const val = localStorage.getItem("bloom-dock-tone");
+		return val !== null ? parseInt(val) : 0;
+	});
+	// Notch and dock transparency, 0% solid to 100% clear (Appearance).
+	const [dockTransparency, setDockTransparency] = useState(() =>
+		readTransparency(
+			localStorage.getItem("bloom-dock-transparency"),
+			localStorage.getItem("bloom-theme-opacity"),
+			localStorage.getItem("bloom-dock-opacity")
+		)
+	);
+	// Game mode over full-screen apps (Ctrl+Alt+N): always on screen, or
+	// hidden until the cursor reaches the top edge.
+	const [gameModeStyle, setGameModeStyle] = useState<"always" | "hover">(() =>
+		localStorage.getItem("bloom-game-mode") === "always" ? "always" : "hover"
+	);
+	const changeGameModeStyle = (style: "always" | "hover") => {
+		setGameModeStyle(style);
+		saveSetting("bloom-game-mode", style);
+	};
+	// Game mode's main switch, Bloom's resource saver while it's on, and the
+	// games that turn it on by themselves ([{ name, exe }] as JSON).
+	const [gameModeEnabled, setGameModeEnabled] = useState(
+		() => localStorage.getItem("bloom-game-mode-enabled") !== "false"
+	);
+	const toggleGameModeEnabled = () => {
+		const next = !gameModeEnabled;
+		setGameModeEnabled(next);
+		saveSetting("bloom-game-mode-enabled", String(next));
+		invoke("set_game_mode_enabled", { enabled: next }).catch(console.error);
+	};
+	const [gameSaver, setGameSaver] = useState(
+		() => localStorage.getItem("bloom-game-mode-saver") === "true"
+	);
+	const toggleGameSaver = () => {
+		const next = !gameSaver;
+		setGameSaver(next);
+		saveSetting("bloom-game-mode-saver", String(next));
+	};
+	const [gameSound, setGameSound] = useState(
+		() => localStorage.getItem("bloom-game-mode-sound") !== "false"
+	);
+	const toggleGameSound = () => {
+		const next = !gameSound;
+		setGameSound(next);
+		saveSetting("bloom-game-mode-sound", String(next));
+	};
+	const [gameModeGames, setGameModeGames] = useState(
+		() => localStorage.getItem("bloom-game-mode-games") || "[]"
+	);
+	const changeGameModeGames = (json: string) => {
+		setGameModeGames(json);
+		saveSetting("bloom-game-mode-games", json);
+	};
+	// The shortcut that toggles game mode, e.g. "Ctrl+Alt+N".
+	const [gameModeHotkey, setGameModeHotkey] = useState(
+		() => localStorage.getItem("bloom-game-mode-hotkey") || "Ctrl+Alt+N"
+	);
+	/** Registers the shortcut first; saved only if Windows accepted it. */
+	const changeGameModeHotkey = async (hotkey: string): Promise<string | null> => {
+		try {
+			await invoke("set_game_mode_hotkey", { hotkey });
+		} catch (error) {
+			return String(error);
+		}
+		setGameModeHotkey(hotkey);
+		saveSetting("bloom-game-mode-hotkey", hotkey);
+		return null;
+	};
+	// Minutes the phone keeps to download files after sharing ends.
+	const [shareDownloadMinutes, setShareDownloadMinutes] = useState(() => {
+		const val = localStorage.getItem("bloom-share-download-minutes");
+		return val !== null ? parseInt(val) || 10 : 10;
+	});
+	const [notchTransparency, setNotchTransparency] = useState(() =>
+		readTransparency(
+			localStorage.getItem("bloom-notch-transparency"),
+			localStorage.getItem("bloom-theme-opacity"),
+			localStorage.getItem("bloom-notch-opacity")
+		)
+	);
+	// Opacity of the volume and brightness bars together (Settings > Overlays),
+	// stored as transparency like the notch and dock. Solid by default.
+	const [overlayTransparency, setOverlayTransparency] = useState(() => {
+		const n = parseInt(localStorage.getItem("bloom-overlay-transparency") ?? "");
+		return Number.isFinite(n) ? n : DEFAULT_OVERLAY_TRANSPARENCY;
 	});
 	const [dockEdgeDelay, setDockEdgeDelay] = useState(() => {
 		const val = localStorage.getItem("bloom-dock-edge-delay");
 		return val !== null ? parseInt(val) : 200;
 	});
 	const [notchMode, setNotchMode] = useState("fixed");
+	// Se esconde solo (notch): also hidden over an empty desktop; peek out on
+	// alerts while hidden. Old "peek" is smart with both on.
+	const [notchHideOnDesktop, setNotchHideOnDesktop] = useState(
+		() => localStorage.getItem("bloom-notch-hide-desktop") === "true"
+	);
+	const [notchPeekAlerts, setNotchPeekAlerts] = useState(
+		() => localStorage.getItem("bloom-notch-peek-alerts") !== "false"
+	);
+	// Se esconde solo (dock): also hidden over an empty desktop. Old "peek".
+	const [dockHideOnDesktop, setDockHideOnDesktop] = useState(
+		() =>
+			localStorage.getItem("bloom-dock-hide-desktop") === "true" ||
+			localStorage.getItem("bloom-dock-mode") === "peek"
+	);
 	const [notchEdgeDelay, setNotchEdgeDelay] = useState(() => {
 		const val = localStorage.getItem("bloom-notch-edge-delay");
 		return val !== null ? parseInt(val) : 200;
 	});
+	const [notchCornerSide, setNotchCornerSide] = useState<"left" | "right">(() =>
+		localStorage.getItem("bloom-notch-corner-side") === "right" ? "right" : "left"
+	);
+	// The display the notch appears on, by its Windows device name; "" is the
+	// primary display.
+	const [notchMonitor, setNotchMonitor] = useState(
+		() => localStorage.getItem("bloom-notch-monitor") ?? ""
+	);
 	const [lowBatteryThreshold, setLowBatteryThreshold] = useState(20);
 	const [updateStatus, setUpdateStatus] = useState<
 		"idle" | "checking" | "available" | "uptodate" | "error" | "downloading" | "installing"
@@ -281,10 +411,55 @@ export function useSettings() {
 			apply(getVal("bloom-scale"), setScale, parseFloat);
 			apply(getVal("bloom-low-battery-threshold"), setLowBatteryThreshold, parseInt);
 
-			apply(getVal("bloom-notch-mode"), setNotchMode, (v) => (v === "auto-hide" ? "smart" : v));
+			apply(getVal("bloom-notch-hide-desktop"), setNotchHideOnDesktop, readBool);
+			apply(getVal("bloom-notch-peek-alerts"), setNotchPeekAlerts, (v) => v !== "false");
+			apply(getVal("bloom-dock-hide-desktop"), setDockHideOnDesktop, readBool);
+			apply(getVal("bloom-notch-mode"), setNotchMode, (v) => {
+				if (v === "peek") {
+					setNotchHideOnDesktop(true);
+					setNotchPeekAlerts(true);
+				}
+				return v === "auto-hide" || v === "peek" ? "smart" : v;
+			});
 			apply(getVal("bloom-notch-edge-delay"), setNotchEdgeDelay, parseInt);
-			apply(getVal("bloom-dock-mode"), setDockMode, (v) => (v === "auto-hide" ? "smart" : v));
+			apply(getVal("bloom-notch-corner-side"), setNotchCornerSide, (v) =>
+				v === "right" ? "right" : "left"
+			);
+			apply(getVal("bloom-notch-monitor"), setNotchMonitor, (v) => v);
+			apply(getVal("bloom-dock-mode"), setDockMode, (v) => {
+				if (v === "peek") setDockHideOnDesktop(true);
+				return v === "auto-hide" || v === "peek" ? "smart" : v;
+			});
 			apply(getVal("bloom-dock-edge-delay"), setDockEdgeDelay, parseInt);
+			apply(getVal("bloom-dock-tray-button"), setDockTrayButton, (v) => v !== "false");
+			apply(getVal("bloom-dock-show-desktop"), setDockShowDesktop, (v) => v !== "false");
+			apply(getVal("bloom-dock-icon-size"), setDockIconSize, parseInt);
+			apply(getVal("bloom-dock-tone"), setDockTone, parseInt);
+			setDockTransparency(
+				readTransparency(
+					getVal("bloom-dock-transparency"),
+					getVal("bloom-theme-opacity"),
+					getVal("bloom-dock-opacity")
+				)
+			);
+			setNotchTransparency(
+				readTransparency(
+					getVal("bloom-notch-transparency"),
+					getVal("bloom-theme-opacity"),
+					getVal("bloom-notch-opacity")
+				)
+			);
+			apply(getVal("bloom-overlay-transparency"), setOverlayTransparency, (v) => {
+				const n = parseInt(v);
+				return Number.isFinite(n) ? n : DEFAULT_OVERLAY_TRANSPARENCY;
+			});
+			apply(getVal("bloom-share-download-minutes"), setShareDownloadMinutes, (v) => parseInt(v) || 10);
+			apply(getVal("bloom-game-mode-hotkey"), setGameModeHotkey, (v) => v || "Ctrl+Alt+N");
+			apply(getVal("bloom-game-mode-enabled"), setGameModeEnabled, (v) => v !== "false");
+			apply(getVal("bloom-game-mode-saver"), setGameSaver, (v) => v === "true");
+			apply(getVal("bloom-game-mode-sound"), setGameSound, (v) => v !== "false");
+			apply(getVal("bloom-game-mode-games"), setGameModeGames, (v) => v || "[]");
+			apply(getVal("bloom-game-mode"), setGameModeStyle, (v) => (v === "always" ? "always" : "hover"));
 
 			const savedCity = getVal("bloom-weather-city");
 			if (savedCity) setCityName(savedCity);
@@ -321,6 +496,7 @@ export function useSettings() {
 	// write. A failed save reloads the page from persisted values and leaves a
 	// visible error instead of keeping an optimistic control value on screen.
 	const saveSetting = (key: string, value: string | null): Promise<boolean> => {
+		localEditAt.current[key] = Date.now();
 		const operation = saveQueue.current.then(async () => {
 			if (saveFailed.current) return false;
 			try {
@@ -400,20 +576,62 @@ export function useSettings() {
 			.then(setAutostart)
 			.catch(() => {});
 
-		getVersion()
-			.then((ver) => setAppVersion(ver || "3.1.2"))
-			.catch(() => setAppVersion("3.1.2"));
+		// A build with its own product name (a local test build, say) shows it
+		// beside the version so it can't be mistaken for the official app.
+		Promise.all([getVersion(), getName().catch(() => "Alice")])
+			.then(([ver, name]) => {
+				const version = ver || "1.0.0";
+				setAppVersion(name && name.toLowerCase() !== "alice" ? `${version} (${name})` : version);
+			})
+			.catch(() => setAppVersion("1.0.0"));
 
 		checkForUpdates(false);
 	}, []);
 
 	// ── Sync settings from other windows ──
-	useSettingsSync({
+	useSettingsSync(ignoreOwnEchoes(localEditAt, {
 		"bloom-agent-alerts-enabled": setAgentAlertsEnabled,
-		"bloom-dock-mode": setDockMode,
+		"bloom-dock-mode": (v: unknown) => {
+			if (v === "peek") setDockHideOnDesktop(true);
+			setDockMode(v === "auto-hide" || v === "peek" ? "smart" : String(v));
+		},
+		"bloom-dock-hide-desktop": (v: unknown) => setDockHideOnDesktop(String(v) === "true"),
+		"bloom-notch-hide-desktop": (v: unknown) => setNotchHideOnDesktop(String(v) === "true"),
+		"bloom-notch-peek-alerts": (v: unknown) => setNotchPeekAlerts(String(v) !== "false"),
 		"bloom-dock-edge-delay": setDockEdgeDelay,
-		"bloom-notch-mode": setNotchMode,
+		"bloom-dock-tray-button": (v: unknown) => setDockTrayButton(String(v) !== "false"),
+		"bloom-dock-show-desktop": (v: unknown) => setDockShowDesktop(String(v) !== "false"),
+		"bloom-dock-icon-size": (v: unknown) => setDockIconSize(parseInt(String(v)) || 28),
+		"bloom-dock-tone": (v: unknown) => setDockTone(parseInt(String(v)) || 0),
+		"bloom-dock-transparency": (v: unknown) => {
+			const n = parseInt(String(v));
+			if (Number.isFinite(n)) setDockTransparency(n);
+		},
+		"bloom-notch-transparency": (v: unknown) => {
+			const n = parseInt(String(v));
+			if (Number.isFinite(n)) setNotchTransparency(n);
+		},
+		"bloom-overlay-transparency": (v: unknown) => {
+			const n = parseInt(String(v));
+			if (Number.isFinite(n)) setOverlayTransparency(n);
+		},
+		"bloom-share-download-minutes": (v: unknown) => setShareDownloadMinutes(parseInt(String(v)) || 10),
+		"bloom-game-mode-hotkey": (v: unknown) => setGameModeHotkey(String(v || "Ctrl+Alt+N")),
+		"bloom-game-mode-enabled": (v: unknown) => setGameModeEnabled(String(v) !== "false"),
+		"bloom-game-mode-saver": (v: unknown) => setGameSaver(String(v) === "true"),
+		"bloom-game-mode-sound": (v: unknown) => setGameSound(String(v) !== "false"),
+		"bloom-game-mode-games": (v: unknown) => setGameModeGames(String(v || "[]")),
+		"bloom-game-mode": (v: unknown) => setGameModeStyle(String(v) === "always" ? "always" : "hover"),
+		"bloom-notch-mode": (v: unknown) => {
+			if (v === "peek") {
+				setNotchHideOnDesktop(true);
+				setNotchPeekAlerts(true);
+			}
+			setNotchMode(v === "auto-hide" || v === "peek" ? "smart" : String(v));
+		},
 		"bloom-notch-edge-delay": setNotchEdgeDelay,
+		"bloom-notch-corner-side": (v: unknown) => setNotchCornerSide(String(v) === "right" ? "right" : "left"),
+		"bloom-notch-monitor": (v: unknown) => setNotchMonitor(String(v ?? "")),
 		"bloom-dock-enabled": setDockEnabled,
 		"bloom-dock-icon-only": setDockIconOnly,
 		"bloom-dock-separator-enabled": setDockSeparatorEnabled,
@@ -468,7 +686,7 @@ export function useSettings() {
 			},
 			defaultValue: "system"
 		}
-	});
+	}));
 
 	// ── Listen for system accent changes (adaptive theme) ──
 	useEffect(() => {
@@ -650,6 +868,17 @@ export function useSettings() {
 	const changeNotchDefaultPanel = (panel: NotchPanelChoice) => {
 		setNotchDefaultPanel(panel);
 		saveSetting("bloom-notch-default-panel", panel);
+	};
+
+	// Settings > General: what the notch opens with, either the panel last
+	// left open or always the same one.
+	const setNotchOpeningPanel = (choice: "last" | NotchPanelChoice) => {
+		const remember = choice === "last";
+		if (remember !== notchRememberPanel) {
+			setNotchRememberPanel(remember);
+			saveSetting("bloom-notch-remember-panel", String(remember));
+		}
+		if (!remember) changeNotchDefaultPanel(choice);
 	};
 
 	const toggleMusicCompactNotch = () => {
@@ -864,9 +1093,79 @@ export function useSettings() {
 		saveSetting("bloom-notch-mode", newMode);
 	};
 
+	const toggleNotchHideOnDesktop = () => {
+		const next = !notchHideOnDesktop;
+		setNotchHideOnDesktop(next);
+		saveSetting("bloom-notch-hide-desktop", String(next));
+	};
+
+	const toggleNotchPeekAlerts = () => {
+		const next = !notchPeekAlerts;
+		setNotchPeekAlerts(next);
+		saveSetting("bloom-notch-peek-alerts", String(next));
+	};
+
+	const toggleDockHideOnDesktop = () => {
+		const next = !dockHideOnDesktop;
+		setDockHideOnDesktop(next);
+		saveSetting("bloom-dock-hide-desktop", String(next));
+	};
+
+	const toggleDockTrayButton = () => {
+		const next = !dockTrayButton;
+		setDockTrayButton(next);
+		saveSetting("bloom-dock-tray-button", String(next));
+	};
+
+	const handleDockIconSizeChange = (val: number) => {
+		setDockIconSize(val);
+		saveSetting("bloom-dock-icon-size", val.toString());
+	};
+
+	const toggleDockShowDesktop = () => {
+		const next = !dockShowDesktop;
+		setDockShowDesktop(next);
+		saveSetting("bloom-dock-show-desktop", String(next));
+	};
+
+	const handleDockToneChange = (val: number) => {
+		setDockTone(val);
+		saveSetting("bloom-dock-tone", val.toString());
+	};
+
+	const handleShareDownloadMinutesChange = (val: number) => {
+		setShareDownloadMinutes(val);
+		saveSetting("bloom-share-download-minutes", val.toString());
+	};
+
+	const handleNotchTransparencyChange = (val: number) => {
+		setNotchTransparency(val);
+		saveSetting("bloom-notch-transparency", val.toString());
+	};
+
+	const handleOverlayTransparencyChange = (val: number) => {
+		setOverlayTransparency(val);
+		saveSetting("bloom-overlay-transparency", val.toString());
+	};
+
+	const handleDockTransparencyChange = (val: number) => {
+		setDockTransparency(val);
+		saveSetting("bloom-dock-transparency", val.toString());
+	};
+
 	const handleDockEdgeDelayChange = (val: number) => {
 		setDockEdgeDelay(val);
 		saveSetting("bloom-dock-edge-delay", val.toString());
+	};
+
+	const changeNotchCornerSide = (side: "left" | "right") => {
+		setNotchCornerSide(side);
+		saveSetting("bloom-notch-corner-side", side);
+	};
+
+	const changeNotchMonitor = (id: string) => {
+		setNotchMonitor(id);
+		saveSetting("bloom-notch-monitor", id);
 	};
 
 	const handleNotchEdgeDelayChange = (val: number) => {
@@ -1077,8 +1376,18 @@ export function useSettings() {
 		// Notch
 		notchMode,
 		setNotchModeValue,
+		notchHideOnDesktop,
+		toggleNotchHideOnDesktop,
+		notchPeekAlerts,
+		toggleNotchPeekAlerts,
+		dockHideOnDesktop,
+		toggleDockHideOnDesktop,
 		notchEdgeDelay,
 		handleNotchEdgeDelayChange,
+		notchCornerSide,
+		changeNotchCornerSide,
+		notchMonitor,
+		changeNotchMonitor,
 		calendarMondayFirst,
 		toggleCalendarMondayFirst,
 		calendarEnabled,
@@ -1096,6 +1405,7 @@ export function useSettings() {
 		toggleNotchRememberPanel,
 		notchDefaultPanel,
 		changeNotchDefaultPanel,
+		setNotchOpeningPanel,
 		musicCompactNotch,
 		toggleMusicCompactNotch,
 		shelfPersist,
@@ -1131,6 +1441,34 @@ export function useSettings() {
 		setDockModeValue,
 		dockEdgeDelay,
 		handleDockEdgeDelayChange,
+		dockTrayButton,
+		toggleDockTrayButton,
+		dockShowDesktop,
+		toggleDockShowDesktop,
+		dockIconSize,
+		handleDockIconSizeChange,
+		dockTone,
+		handleDockToneChange,
+		dockTransparency,
+		handleDockTransparencyChange,
+		notchTransparency,
+		overlayTransparency,
+		handleOverlayTransparencyChange,
+		handleNotchTransparencyChange,
+		shareDownloadMinutes,
+		handleShareDownloadMinutesChange,
+		gameModeStyle,
+		gameModeHotkey,
+		changeGameModeHotkey,
+		gameModeEnabled,
+		toggleGameModeEnabled,
+		gameSaver,
+		toggleGameSaver,
+		gameSound,
+		toggleGameSound,
+		gameModeGames,
+		changeGameModeGames,
+		changeGameModeStyle,
 		dockPreviewEnabled,
 		toggleDockPreview,
 		dockShowBackgroundApps,
@@ -1189,4 +1527,30 @@ export function useSettings() {
 		resetToDefaults,
 		quitBloom: () => invoke("quit_bloom")
 	};
+}
+
+type SyncHandler = ((value: any) => void) | { set: (value: any) => void; defaultValue: unknown };
+
+/** Drop "settings-changed" echoes of this window's own recent saves. */
+function ignoreOwnEchoes(
+	localEditAt: { current: Record<string, number> },
+	handlers: Record<string, SyncHandler>
+): Record<string, SyncHandler> {
+	const recent = (key: string) => Date.now() - (localEditAt.current[key] ?? 0) < 1500;
+	const out: Record<string, SyncHandler> = {};
+	for (const [key, handler] of Object.entries(handlers)) {
+		if (typeof handler === "function") {
+			out[key] = (value: any) => {
+				if (!recent(key)) handler(value);
+			};
+		} else {
+			out[key] = {
+				set: (value: any) => {
+					if (!recent(key)) handler.set(value);
+				},
+				defaultValue: handler.defaultValue
+			};
+		}
+	}
+	return out;
 }

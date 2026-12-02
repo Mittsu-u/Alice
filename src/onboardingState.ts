@@ -8,7 +8,8 @@ export interface OnboardingChoices {
 }
 
 function mode(value: unknown, fallback: SurfaceMode): SurfaceMode {
-	if (value === "auto-hide") return "smart";
+	// "Peek" is now "smart" with its hide-over-the-desktop switch on.
+	if (value === "auto-hide" || value === "peek") return "smart";
 	return value === "fixed" || value === "smart" || value === "peek" ? value : fallback;
 }
 

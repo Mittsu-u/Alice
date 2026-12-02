@@ -1,8 +1,8 @@
 [package]
 name = "bloom"
-version = "3.10.2"
-description = ""
-authors = ["sehaz"]
+version = "1.0.0-beta.1"
+description = "Alice: a notch and dock for Windows, based on Bloom by little-systems"
+authors = ["Mittsu-u", "sehaz (Bloom)"]
 edition = "2021"
 license = "GPL-3.0-only"
 

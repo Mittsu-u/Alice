@@ -1,12 +1,12 @@
 //! A closed settings window must not keep a WebView2 renderer alive.
 //! Call with_window from a worker, never a synchronous Windows event handler.
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager, Runtime, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewWindow, WebviewWindowBuilder};
 
 static CREATION_LOCK: Mutex<()> = Mutex::new(());
 
 fn settings_icon() -> Result<tauri::image::Image<'static>, String> {
-    tauri::image::Image::from_bytes(include_bytes!("../../public/bloom-settings-sliders.png"))
+    tauri::image::Image::from_bytes(include_bytes!("../../public/alice-settings.png"))
         .map_err(|e| e.to_string())
 }
 
@@ -48,6 +48,14 @@ pub fn with_window<R: Runtime, T>(
         .map_err(|e| e.to_string())?
         .build()
         .map_err(|e| e.to_string())?;
+    // There is only one Alice: when Settings goes away she returns to the
+    // notch (see src/aliceWhereabouts.ts).
+    let events = app.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::Destroyed = event {
+            let _ = events.emit("alice-settings", false);
+        }
+    });
     // Initialize and show while still holding the lock, so close cannot destroy
     // the window between creation and the caller's appearance/focus operations.
     Ok(action(&window, true))

@@ -14,6 +14,14 @@ export interface AppInfo {
 	icon_path?: string;
 }
 
+/** One notification-area icon, for the dock's "^" panel (tray::TrayIconEntry). */
+export interface TrayIconEntry {
+	key: string;
+	name: string;
+	path: string;
+	hidden: boolean;
+}
+
 export interface TrayApp {
 	name: string;
 	path: string;

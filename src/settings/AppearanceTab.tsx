@@ -7,7 +7,9 @@ import {
 	Sun,
 	Square,
 	Maximize2,
-	Sparkles
+	Sparkles,
+	PanelTop,
+	PanelBottom
 } from "lucide-react";
 import { SettingRow } from "./SettingRow";
 
@@ -28,6 +30,13 @@ interface AppearanceTabProps {
 	toggleEdgeShine: () => void;
 	scale: number;
 	handleScaleChange: (val: number) => void;
+	notchTransparency: number;
+	handleNotchTransparencyChange: (val: number) => void;
+	dockEnabled: boolean;
+	dockTransparency: number;
+	handleDockTransparencyChange: (val: number) => void;
+	dockTone: number;
+	handleDockToneChange: (val: number) => void;
 }
 
 export function AppearanceTab({
@@ -46,7 +55,14 @@ export function AppearanceTab({
 	edgeShineEnabled,
 	toggleEdgeShine,
 	scale,
-	handleScaleChange
+	handleScaleChange,
+	notchTransparency,
+	handleNotchTransparencyChange,
+	dockEnabled,
+	dockTransparency,
+	handleDockTransparencyChange,
+	dockTone,
+	handleDockToneChange
 }: AppearanceTabProps) {
 	useTranslation();
 	const showCustomColor = themeMode === "custom";
@@ -93,24 +109,6 @@ export function AppearanceTab({
 					</SettingRow>
 				)}
 
-				<SettingRow
-					previewId="background-opacity"
-					icon={Contrast}
-					label={t("settings.appearance.opacity")}
-					desc={t("settings.appearance.opacityDesc", { percent: Math.round(themeOpacity * 100) })}
-					divider={showAdvancedSliders}
-				>
-					<input
-						type="range"
-						min="0.1"
-						max="1.0"
-						step="0.05"
-						value={themeOpacity}
-						onChange={(e) => handleOpacityChange(parseFloat(e.target.value))}
-						className="settings-slider"
-					/>
-				</SettingRow>
-
 				{showAdvancedSliders && (
 					<>
 						<SettingRow
@@ -139,7 +137,6 @@ export function AppearanceTab({
 							desc={t("settings.appearance.brightnessDesc", {
 								percent: Math.round(themeBrightness * 100)
 							})}
-							divider={false}
 						>
 							<input
 								type="range"
@@ -153,10 +150,6 @@ export function AppearanceTab({
 						</SettingRow>
 					</>
 				)}
-			</div>
-
-			<div className="setting-group-label">{t("settings.groups.display")}</div>
-			<div className="setting-group">
 				<SettingRow
 					previewId="edge-shine"
 					icon={Sparkles}
@@ -173,6 +166,103 @@ export function AppearanceTab({
 						<span className="slider"></span>
 					</label>
 				</SettingRow>
+				<SettingRow
+					previewId="background-opacity"
+					icon={Contrast}
+					label={t("settings.appearance.opacity")}
+					desc={t("settings.appearance.opacityDesc", {
+						percent: Math.round((1 - themeOpacity) * 100)
+					})}
+					divider={false}
+				>
+					<input
+						type="range"
+						min="0"
+						max="90"
+						step="5"
+						value={Math.round((1 - themeOpacity) * 100)}
+						onChange={(e) => handleOpacityChange((100 - parseInt(e.target.value)) / 100)}
+						onDoubleClick={() => handleOpacityChange(0.8)}
+						className="settings-slider"
+					/>
+				</SettingRow>
+			</div>
+
+			<div className="setting-group-label">{t("settings.groups.notch")}</div>
+			<div className="setting-group">
+				<SettingRow
+					previewId="notch-behavior"
+					icon={PanelTop}
+					label={t("settings.appearance.notchOpacity")}
+					desc={t("settings.appearance.opacityPercentDesc", { percent: 100 - notchTransparency })}
+					divider={false}
+				>
+					<input
+						type="range"
+						min="0"
+						max="100"
+						step="5"
+						value={100 - notchTransparency}
+						onChange={(e) => handleNotchTransparencyChange(100 - parseInt(e.target.value))}
+						onDoubleClick={() => handleNotchTransparencyChange(20)}
+						className="settings-slider"
+					/>
+				</SettingRow>
+			</div>
+
+			{dockEnabled && (
+				<>
+					<div className="setting-group-label">{t("settings.groups.dock")}</div>
+					<div className="setting-group">
+						<SettingRow
+							previewId="dock-opacity"
+							icon={PanelBottom}
+							label={t("settings.appearance.dockOpacity")}
+							desc={t("settings.appearance.opacityPercentDesc", { percent: 100 - dockTransparency })}
+						>
+							<input
+								type="range"
+								min="0"
+								max="100"
+								step="5"
+								value={100 - dockTransparency}
+								onChange={(e) => handleDockTransparencyChange(100 - parseInt(e.target.value))}
+								onDoubleClick={() => handleDockTransparencyChange(20)}
+								className="settings-slider"
+							/>
+						</SettingRow>
+
+						<SettingRow
+							previewId="dock-tone"
+							icon={Sun}
+							label={t("ui.dockTab.dockTone")}
+							desc={
+								dockTone === 0
+									? t("ui.dockTab.dockToneSame")
+									: dockTone < 0
+										? t("ui.dockTab.dockToneDarker", { percent: -dockTone })
+										: t("ui.dockTab.dockToneLighter", { percent: dockTone })
+							}
+							divider={false}
+						>
+							<input
+								type="range"
+								min="-50"
+								max="50"
+								step="5"
+								value={dockTone}
+								onChange={(e) => handleDockToneChange(parseInt(e.target.value))}
+								onDoubleClick={() => handleDockToneChange(0)}
+								className="settings-slider"
+							/>
+						</SettingRow>
+
+					</div>
+				</>
+			)}
+
+			<div className="setting-group-label">{t("settings.groups.display")}</div>
+			<div className="setting-group">
 				<SettingRow
 					previewId="screen-corners"
 					icon={Square}

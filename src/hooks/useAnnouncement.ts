@@ -10,7 +10,10 @@ export interface Announcement {
 	url?: string;
 }
 
-const ENDPOINT = "https://bloom.sehaz.space/announcements.json";
+// Bloom's announcements are for Bloom; Alice has no announcement server
+// (yet), so nothing is fetched. Set a URL here, and allow it in the CSP
+// (tauri.conf.json), to bring them back.
+const ENDPOINT: string | null = null;
 const CACHE_KEY = "bloom-announcement-cache";
 const CACHE_AT_KEY = "bloom-announcement-cache-at";
 const DISMISSED_KEY = "bloom-announcement-dismissed";
@@ -50,6 +53,7 @@ function fetchAnnouncement(): Promise<Announcement | null> {
 			const controller = new AbortController();
 			const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 			try {
+				if (!ENDPOINT) return null;
 				const res = await fetch(ENDPOINT, { cache: "no-store", signal: controller.signal });
 				if (!res.ok) throw new Error(`HTTP ${res.status}`);
 				return normalize(await res.json());

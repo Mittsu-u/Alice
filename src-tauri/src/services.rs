@@ -1364,6 +1364,10 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
         let mut last_notch_overlap: Option<bool> = None;
         let mut last_dock_maximized: Option<bool> = None;
         let mut last_fg_maximized = false;
+        // any_maximized_window_on_primary() walks the whole Z-order, so it is
+        // refreshed every few ticks rather than on each one.
+        let mut any_maximized = false;
+        let mut any_maximized_ticks = 0u32;
         let mut last_hwnd = HWND(std::ptr::null_mut());
         let mut last_emit = Instant::now();
         let mut is_known_shell = false;
@@ -1493,6 +1497,12 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                 let mut should_notch_overlap = false;
                 let mut should_maximized = false;
                 let mut current_is_fs = false;
+                // The display the notch is on, which can differ from the
+                // primary one the dock uses (see `notch_monitor`).
+                let notch_hmon = handle_visibility
+                    .get_webview_window("main")
+                    .and_then(|w| w.hwnd().ok())
+                    .map(|h| MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
 
                 // Cheap check every tick: the foreground hwnd doesn't change when
                 // the user clicks maximize, so without this the adaptive dock
@@ -1567,6 +1577,8 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                                 if GetMonitorInfoA(h_monitor, &mut mi).as_bool() {
                                     let screen_rect = mi.rcMonitor;
                                     let is_primary = is_primary_monitor(mi.dwFlags);
+                                    let on_notch_mon =
+                                        notch_hmon.map_or(is_primary, |m| m == h_monitor);
                                     let is_maximized =
                                         IsZoomed(hwnd).as_bool() || (style & WS_MAXIMIZE.0) != 0;
                                     let is_maximized_standard =
@@ -1598,13 +1610,12 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                                         && rect.bottom >= screen_rect.bottom;
 
                                     // Truly fullscreen means client covers screen, OR window matches screen but is not just a standard maximized window
-                                    current_is_fs = is_primary
-                                        && (is_client_fullscreen || is_matches_screen)
+                                    let covers_screen = (is_client_fullscreen || is_matches_screen)
                                         && !is_maximized_standard;
+                                    current_is_fs = is_primary && covers_screen;
 
                                     if is_primary && (current_is_fs || is_maximized) {
                                         should_overlap = true;
-                                        should_notch_overlap = true;
                                         // Standard maximized windows leave the dock's
                                         // reserved strip empty on both sides, so the dock
                                         // can stretch to a full taskbar. True fullscreen
@@ -1619,11 +1630,18 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                                                 screen_rect.bottom - (56.0 * cached_scale) as i32,
                                             );
                                         }
+                                    }
 
+                                    if on_notch_mon && (covers_screen || is_maximized) {
+                                        should_notch_overlap = true;
+                                    } else if on_notch_mon {
                                         if let Ok(notch_rect_lock) = NOTCH_RECT.lock() {
                                             if let Some(nr) = *notch_rect_lock {
                                                 let scale = cached_scale;
-                                                let n_left = (nr.x as f64 * scale) as i32;
+                                                // NOTCH_RECT is relative to the notch window,
+                                                // which starts at its display's left edge.
+                                                let n_left =
+                                                    screen_rect.left + (nr.x as f64 * scale) as i32;
                                                 let n_right =
                                                     n_left + (nr.width as f64 * scale) as i32;
                                                 let res_h = (36.0 * scale) as i32;
@@ -1683,6 +1701,16 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                 {
                     let _ = handle_visibility.emit("notch-overlap", should_notch_overlap);
                     last_notch_overlap = Some(should_notch_overlap);
+                }
+
+                // A maximized window further back still fills the screen behind
+                // a smaller focused one, so the adaptive dock stays full width.
+                if any_maximized_ticks == 0 {
+                    any_maximized = any_maximized_window_on_primary(my_process_id);
+                }
+                any_maximized_ticks = (any_maximized_ticks + 1) % 4;
+                if !should_maximized && !current_is_fs && any_maximized {
+                    should_maximized = true;
                 }
 
                 // Adaptive dock signal: a standard maximized foreground window.
@@ -2075,6 +2103,13 @@ static MH_LAST_DOCK_IGNORE: AtomicI32 = AtomicI32::new(-1);
 static MH_LAST_OV_IGNORE: AtomicI32 = AtomicI32::new(-1);
 static MH_LAST_EDGE_HOVER: AtomicI32 = AtomicI32::new(-1);
 static MH_LAST_TOP_EDGE_HOVER: AtomicI32 = AtomicI32::new(-1);
+/// Whether the cursor is near the screen's top-left corner, where the tucked
+/// away notch waits (see "notch-corner-near"). Tracked without making that
+/// area take clicks, so apps beneath keep working there.
+static MH_LAST_CORNER_NEAR: AtomicI32 = AtomicI32::new(-1);
+/// Whether the cursor is near the screen's bottom-right corner, where the
+/// dock's volume mixer button shows (see "dock-corner-near").
+static MH_LAST_DOCK_CORNER_NEAR: AtomicI32 = AtomicI32::new(-1);
 static MH_LAST_LEFT_EDGE_HOVER: AtomicI32 = AtomicI32::new(-1);
 static MH_LAST_RIGHT_EDGE_HOVER: AtomicI32 = AtomicI32::new(-1);
 static MH_DOCK_EXPIRY_MS: AtomicI64 = AtomicI64::new(0);
@@ -2129,6 +2164,63 @@ fn is_start_menu_process_path(path: &str) -> bool {
 fn is_primary_monitor(flags: u32) -> bool {
     const PRIMARY_MONITOR_FLAG: u32 = 1;
     flags & PRIMARY_MONITOR_FLAG != 0
+}
+
+/// Whether any standard maximized window (with a caption, not minimized,
+/// hidden, cloaked or a tool window) is open on the primary monitor. The
+/// adaptive dock stays full width while one is on screen, even when focus has
+/// moved to a smaller window in front of it, as the taskbar would.
+fn any_maximized_window_on_primary(my_process_id: u32) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoA, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetTopWindow, GetWindow, IsIconic, IsZoomed, GWL_STYLE, GW_HWNDNEXT, WS_CAPTION,
+    };
+    unsafe {
+        let mut hwnd = GetTopWindow(None).unwrap_or_default();
+        let mut checked = 0;
+        while !hwnd.is_invalid() && checked < 512 {
+            checked += 1;
+            let next = GetWindow(hwnd, GW_HWNDNEXT).unwrap_or_default();
+            if !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || !IsZoomed(hwnd).as_bool()
+            {
+                hwnd = next;
+                continue;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let mut cloaked = 0u32;
+            let is_cloaked = DwmGetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+                &mut cloaked as *mut _ as *mut _,
+                4,
+            )
+            .is_ok()
+                && cloaked != 0;
+            if pid != my_process_id
+                && !is_cloaked
+                && (style & WS_CAPTION.0) != 0
+                && (ex_style & WS_EX_TOOLWINDOW.0) == 0
+            {
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoA(monitor, &mut mi).as_bool() && is_primary_monitor(mi.dwFlags) {
+                    return true;
+                }
+            }
+            hwnd = next;
+        }
+        false
+    }
 }
 
 /// Hover-intent ("pressure") gate for the top edge. Contact with the top band
@@ -2490,17 +2582,26 @@ fn top_edge_dwell_ms(app_handle: &AppHandle) -> i64 {
 /// True when the cursor sits inside the top-edge hot band on the primary
 /// monitor. Shared by the dwell gate and top-edge hit-testing continuity.
 fn in_top_edge_band(cursor: windows::Win32::Foundation::POINT, scale: f64) -> bool {
-    let (mon_x, mon_y) = MH_CACHED_MON_POS
-        .lock()
-        .ok()
-        .and_then(|g| *g)
-        .unwrap_or((0, 0));
-    let mon_w = MH_CACHED_MON_SIZE
-        .lock()
-        .ok()
-        .and_then(|g| *g)
-        .map(|s| s.0 as i32)
-        .unwrap_or(1920);
+    // The notch window spans the top of whichever display the notch is on
+    // (see `notch_monitor`), so its rect is that display's top edge.
+    let main_rect = MAIN_WINDOW_RECT.lock().ok().and_then(|g| *g);
+    let (mon_x, mon_y, mon_w) = match main_rect {
+        Some((pos, size)) => (pos.x, pos.y, size.width as i32),
+        None => {
+            let (x, y) = MH_CACHED_MON_POS
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .unwrap_or((0, 0));
+            let w = MH_CACHED_MON_SIZE
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .map(|s| s.0 as i32)
+                .unwrap_or(1920);
+            (x, y, w)
+        }
+    };
 
     cursor.y <= (mon_y + (TOP_EDGE_BAND_PX * scale) as i32)
         && cursor.x >= mon_x
@@ -2548,13 +2649,45 @@ fn top_edge_armed_for(
 
 /// Hover + click-through state for the notch window. Shared by the mouse hook
 /// (on movement) and the top-edge watchdog (to finish a stationary dwell).
+/// Whether the app under the cursor has it hidden (a game while aiming), as
+/// last seen while the notch or dock was click-through. Once Bloom takes the
+/// mouse, the cursor shows because of Bloom itself, so the reading is kept
+/// until it lets go.
+static GAME_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static DOCK_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+fn game_hides_cursor() -> bool {
+    cursor_hidden_latched(&MH_LAST_MAIN_IGNORE, &GAME_CURSOR_HIDDEN)
+}
+
+fn cursor_hidden_latched(last_ignore: &AtomicI32, latch: &AtomicBool) -> bool {
+    if last_ignore.load(Ordering::Relaxed) == 0 {
+        return latch.load(Ordering::Relaxed);
+    }
+    let hidden = unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+        let mut info = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        GetCursorInfo(&mut info).is_ok()
+            && ((info.flags.0 & CURSOR_SHOWING.0) == 0 || info.hCursor.is_invalid())
+    };
+    latch.store(hidden, Ordering::Relaxed);
+    hidden
+}
+
 fn update_main_interaction(
     app_handle: &AppHandle,
     cursor: windows::Win32::Foundation::POINT,
     now: i64,
     fg_fs: bool,
 ) {
-    if fg_fs {
+    // Game mode keeps the notch usable over a full-screen app, but not while
+    // the game hides the cursor (aiming): it still moves under the hood, and
+    // over an interactive notch Windows would show it again.
+    let game_mode = fg_fs && crate::game_mode::is_active() && !game_hides_cursor();
+    if fg_fs && !game_mode {
         // Fullscreen foreground app or capture overlay: Bloom steps aside and
         // any pending top-edge dwell is dropped.
         MH_TOP_EDGE_ENTER_MS.store(0, Ordering::Relaxed);
@@ -2589,12 +2722,15 @@ fn update_main_interaction(
     let in_notch_hover = NOTCH_IS_HOVERED.load(Ordering::Relaxed);
     let scale = main_win.scale_factor().unwrap_or(1.0);
     // The top-edge reveal exists only to bring a hidden notch on screen: it is
-    // dwell-gated, and fixed mode (always visible) skips it entirely. This is
+    // dwell-gated, and fixed/overlay modes (always visible) skip it entirely. This is
     // about showing the notch — the hit-testing continuity below is separate
     // and must stay immediate.
-    let edge_armed = if notch_mode_reserves_work_area(
-        get_setting_str(app_handle, "bloom-notch-mode").as_deref(),
-    ) {
+    // In game mode's "until the cursor comes" style the notch reveals from
+    // the top edge like peek mode, whatever the notch mode is.
+    let game_hover = game_mode && crate::game_mode::hides_until_hover(app_handle);
+    let edge_armed = if !game_hover
+        && notch_mode_always_visible(get_setting_str(app_handle, "bloom-notch-mode").as_deref())
+    {
         MH_TOP_EDGE_ENTER_MS.store(0, Ordering::Relaxed);
         MH_TOP_EDGE_ARMED.store(false, Ordering::Relaxed);
         false
@@ -2621,11 +2757,42 @@ fn update_main_interaction(
     let mut is_click_interactive = false;
     let main_rect_val = MAIN_WINDOW_RECT.lock().ok().and_then(|g| *g);
 
-    if let Some((win_pos, _)) = main_rect_val {
+    if let Some((win_pos, win_size)) = main_rect_val {
+        // Dot mode's tab sits in the top-left or top-right corner. Coming
+        // near takes the small zone; staying near holds over a wider one that
+        // covers the play button and the timer beside it, so moving along the
+        // edge or onto them doesn't make them flicker in and out.
+        let was_near = MH_LAST_CORNER_NEAR.load(Ordering::Relaxed) == 1;
+        let (zone_w, zone_h) = if was_near {
+            (200.0, 90.0)
+        } else {
+            (80.0, 56.0)
+        };
+        let corner_w = (zone_w * scale) as i32;
+        let near_x =
+            if get_setting_str(app_handle, "bloom-notch-corner-side").as_deref() == Some("right") {
+                let right = win_pos.x + win_size.width as i32;
+                cursor.x >= right - corner_w && cursor.x <= right
+            } else {
+                cursor.x >= win_pos.x && cursor.x <= win_pos.x + corner_w
+            };
+        let near_corner =
+            near_x && cursor.y >= win_pos.y && cursor.y <= win_pos.y + (zone_h * scale) as i32;
+        let near = if near_corner { 1 } else { 0 };
+        if MH_LAST_CORNER_NEAR.swap(near, Ordering::Relaxed) != near {
+            let _ = app_handle.emit("notch-corner-near", near_corner);
+        }
+
         if let Ok(region) = NOTCH_RECT.try_lock() {
             if let Some(r) = *region {
-                let pad_x = (20.0 * scale) as i32;
-                let pad_y_bottom = (5.0 * scale) as i32;
+                // While hovered, keep a wider band interactive so the webview
+                // can apply its own leave margin (HOVER_RELEASE_MARGIN, 80px)
+                // instead of collapsing the moment the pointer exits the box.
+                let (pad_x, pad_y_bottom) = if in_notch_hover {
+                    ((92.0 * scale) as i32, (92.0 * scale) as i32)
+                } else {
+                    ((20.0 * scale) as i32, (5.0 * scale) as i32)
+                };
                 // Hysteresis keeps the notch interactive a little past its
                 // bounds once grabbed, so removing the edge-forced
                 // interactivity doesn't reintroduce boundary flicker.
@@ -2802,7 +2969,11 @@ fn update_dock_interaction(
     now: i64,
     fg_fs: bool,
 ) {
-    if fg_fs && !DOCK_SHELL_INTERACTION.load(Ordering::Relaxed) {
+    // A hidden cursor (a game while aiming) still moves under the hood: it
+    // must not bring the dock up at the bottom edge, nor show again over it.
+    let cursor_hidden = !DOCK_SHELL_INTERACTION.load(Ordering::Relaxed)
+        && cursor_hidden_latched(&MH_LAST_DOCK_IGNORE, &DOCK_CURSOR_HIDDEN);
+    if (fg_fs && !DOCK_SHELL_INTERACTION.load(Ordering::Relaxed)) || cursor_hidden {
         // Fullscreen foreground app or capture overlay: the dock must not
         // intercept input (e.g. a Snipping Tool selection ending at the
         // bottom edge), so keep it click-through.
@@ -2839,6 +3010,29 @@ fn update_dock_interaction(
         .and_then(|g| *g)
         .map(|s| (s.0 as i32, s.1 as i32))
         .unwrap_or((1920, 1080));
+
+    // The volume mixer button pops up near the bottom-right corner. Coming
+    // near takes a small zone, staying near a wider one, like the notch's
+    // corner (see update_main_interaction).
+    {
+        let scale = dock_win.scale_factor().unwrap_or(1.0);
+        let was_near = MH_LAST_DOCK_CORNER_NEAR.load(Ordering::Relaxed) == 1;
+        let (zone_w, zone_h) = if was_near {
+            (150.0, 130.0)
+        } else {
+            (90.0, 80.0)
+        };
+        let right = mon_x + mon_w;
+        let bottom = mon_y + mon_h;
+        let near = cursor.x >= right - (zone_w * scale) as i32
+            && cursor.x <= right
+            && cursor.y >= bottom - (zone_h * scale) as i32
+            && cursor.y <= bottom;
+        let value = if near { 1 } else { 0 };
+        if MH_LAST_DOCK_CORNER_NEAR.swap(value, Ordering::Relaxed) != value {
+            let _ = app_handle.emit("dock-corner-near", near);
+        }
+    }
 
     let mut is_click_interactive = false;
     let mut is_hovered = false;
@@ -2880,6 +3074,25 @@ fn update_dock_interaction(
                         is_click_interactive = true;
                     }
                     dock_span = Some((rx, rx + rw));
+                }
+            }
+
+            if !is_click_interactive {
+                if let Ok(rect) = SHOW_DESKTOP_RECT.try_lock() {
+                    if let Some(r) = *rect {
+                        let scale = dock_win.scale_factor().unwrap_or(1.0);
+                        let rx = win_pos.x + (r.x as f64 * scale) as i32;
+                        let ry = win_pos.y + (r.y as f64 * scale) as i32;
+                        let rw = (r.width as f64 * scale).ceil() as i32;
+                        let rh = (r.height as f64 * scale).ceil() as i32;
+                        if cursor.x >= rx
+                            && cursor.x <= (rx + rw)
+                            && cursor.y >= ry
+                            && cursor.y <= (ry + rh)
+                        {
+                            is_click_interactive = true;
+                        }
+                    }
                 }
             }
 
@@ -3615,8 +3828,43 @@ pub fn sync_overlays(app: &AppHandle) {
     }
 }
 
+/// The display the notch appears on: the one picked in settings
+/// (`bloom-notch-monitor`, by Windows device name) while it's connected,
+/// otherwise the primary display.
+pub fn notch_monitor(app: &AppHandle) -> Option<tauri::Monitor> {
+    let wanted = get_setting_str(app, "bloom-notch-monitor").filter(|s| !s.is_empty());
+    if let Some(wanted) = wanted {
+        if let Ok(monitors) = app.available_monitors() {
+            if let Some(monitor) = monitors
+                .into_iter()
+                .find(|m| m.name().is_some_and(|n| *n == wanted))
+            {
+                return Some(monitor);
+            }
+        }
+    }
+    app.primary_monitor().ok().flatten()
+}
+
+/// Places the notch window across the top of its display, for the modes that
+/// don't reserve screen space (fixed mode is placed by `register_appbar`).
+pub fn position_main_window(app: &AppHandle) {
+    let Some(main_win) = app.get_webview_window("main") else {
+        return;
+    };
+    if let Some(monitor) = notch_monitor(app) {
+        let m_pos = monitor.position();
+        let m_size = monitor.size();
+        let scale = monitor.scale_factor();
+        let bloom_scale = crate::utils::get_bloom_scale(app);
+        let target_height = (420.0 * bloom_scale * scale) as u32;
+        let _ = main_win.set_position(tauri::PhysicalPosition::new(m_pos.x, m_pos.y));
+        let _ = main_win.set_size(tauri::PhysicalSize::new(m_size.width, target_height));
+    }
+}
+
 pub fn register_appbar(window: tauri::WebviewWindow) {
-    if let Ok(Some(monitor)) = window.app_handle().primary_monitor() {
+    if let Some(monitor) = notch_monitor(window.app_handle()) {
         let m_size = monitor.size();
         let m_pos = monitor.position();
         let hwnd = window.hwnd().unwrap();
@@ -3717,7 +3965,7 @@ pub fn register_appbar(window: tauri::WebviewWindow) {
         tauri::async_runtime::spawn(async move {
             for _ in 0..10 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if let Ok(Some(_monitor)) = w.app_handle().primary_monitor() {
+                if notch_monitor(w.app_handle()).is_some() {
                     // Reconcile rather than register directly: the notch mode
                     // may have changed while waiting for the monitor.
                     reconcile_main_appbar(w.app_handle());
@@ -3759,6 +4007,13 @@ fn notch_mode_reserves_work_area(mode: Option<&str>) -> bool {
     mode.map(|m| m == "fixed").unwrap_or(true)
 }
 
+/// Fixed and overlay keep the notch on screen at all times, so neither needs
+/// the dwell-gated top-edge reveal. Overlay differs from fixed only in that it
+/// floats above windows instead of reserving a work-area strip.
+fn notch_mode_always_visible(mode: Option<&str>) -> bool {
+    mode.map(|m| m == "fixed" || m == "overlay").unwrap_or(true)
+}
+
 /// Bring the main AppBar registration in line with the configured notch mode.
 ///
 /// `MAIN_APPBAR_REGISTERED` can drift from the setting: a DPI/scale change used
@@ -3769,8 +4024,14 @@ fn notch_mode_reserves_work_area(mode: Option<&str>) -> bool {
 pub fn reconcile_main_appbar(app: &AppHandle) {
     let _guard = lock_main_appbar();
     let mode = get_setting_str(app, "bloom-notch-mode");
+    let reserve = notch_mode_reserves_work_area(mode.as_deref());
     if let Some(main_win) = app.get_webview_window("main") {
-        set_main_appbar_reservation(main_win, notch_mode_reserves_work_area(mode.as_deref()));
+        set_main_appbar_reservation(main_win, reserve);
+    }
+    // Fixed mode is placed with its reservation; the others are moved here,
+    // so a display change or a new notch display takes effect.
+    if !reserve {
+        position_main_window(app);
     }
 }
 
@@ -3831,7 +4092,12 @@ fn register_dock_appbar_inner(window: tauri::WebviewWindow, attempt: i32) {
             return;
         }
 
-        let pr = ((56.0 * bloom_scale) * scale) as i32;
+        // The bar is 56 px at the default 28 px icons and grows with them.
+        let icon_size = get_setting_str(window.app_handle(), "bloom-dock-icon-size")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(28.0)
+            .clamp(24.0, 40.0);
+        let pr = (((56.0 + icon_size - 28.0) * bloom_scale) * scale) as i32;
 
         // Serialize with disable_dock_appbar, then check the setting again.
         // A pending registration must not outlive a dock-disable request.
@@ -4081,8 +4347,9 @@ pub unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> B
                         || window_class == "ExploreWClass"
                         || (window_class == "#32770" && dialog_has_tab_control(hwnd));
 
-                    // Filter out Bloom itself (except the Settings window) and some common background processes
-                    if (lowercase_path.contains("bloom.exe") && title != "Settings")
+                    // Filter out Alice itself (except the Settings window) and some common background processes
+                    if (lowercase_path.contains(crate::utils::own_exe_name())
+                        && title != "Settings")
                         || lowercase_path.contains("conhost.exe")
                         || (lowercase_path.contains("explorer.exe") && !is_explorer_window)
                         || lowercase_path.contains("shellexperiencehost.exe")
@@ -4668,8 +4935,8 @@ mod tests {
 
     use super::{
         is_helper_name, is_launchable_entry, is_primary_monitor, is_start_menu_process_path,
-        is_web_app_shortcut, notch_mode_reserves_work_area, pack_cursor, process_exe_name,
-        trim_thumbnail_cache, unpack_cursor, win_number_index,
+        is_web_app_shortcut, notch_mode_always_visible, notch_mode_reserves_work_area, pack_cursor,
+        process_exe_name, trim_thumbnail_cache, unpack_cursor, win_number_index,
     };
 
     #[test]
@@ -4744,6 +5011,15 @@ mod tests {
         assert_eq!(win_number_index(0x30), None);
         assert_eq!(win_number_index(0x41), None);
         assert_eq!(win_number_index(0x61), None);
+    }
+
+    #[test]
+    fn overlay_notch_mode_is_always_visible_without_reserving() {
+        assert!(!notch_mode_reserves_work_area(Some("overlay")));
+        assert!(notch_mode_always_visible(Some("overlay")));
+        assert!(notch_mode_always_visible(Some("fixed")));
+        assert!(!notch_mode_always_visible(Some("smart")));
+        assert!(!notch_mode_always_visible(Some("peek")));
     }
 
     #[test]

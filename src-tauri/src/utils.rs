@@ -1873,3 +1873,18 @@ mod tests {
         assert!(!dock_setting_enabled(Some(&serde_json::json!(true))));
     }
 }
+
+/// This app's own executable name, lowercase ("alice.exe"; Bloom's was
+/// "bloom.exe"), to recognize its own windows and launch targets.
+pub fn own_exe_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_lowercase())
+            })
+            .unwrap_or_else(|| "alice.exe".to_string())
+    })
+}

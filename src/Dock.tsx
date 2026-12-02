@@ -1,5 +1,6 @@
 import { t, tCount, useTranslation, resolveLanguage, setLocale } from "./i18n";
-import { useState, useEffect, useLayoutEffect, useMemo, useRef, memo } from "react";
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, memo, useCallback } from "react";
+import { useTrailingThrottle } from "./hooks/useTrailingThrottle";
 import { motion, AnimatePresence, Reorder } from "framer-motion";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -21,10 +22,13 @@ import {
 	pinnableApp,
 	selectDockTrayApps,
 	type AppInfo,
-	type TrayApp
+	type TrayApp,
+	type TrayIconEntry
 } from "./dockApps";
 import { driveLetter, hideDrive, removeCustomFolder, type DockExtra } from "./dockExtras";
 import { createRegionSender, measureElements, padRect, type RegionRect } from "./windowRegion";
+import { DockIconImg } from "./components/DockIconImg";
+import { readTransparency, transparencyAlpha } from "./transparency";
 
 // Host processes (Edge/Chrome/Brave/ApplicationFrameHost) run every PWA/UWP
 // window, so their window title must be part of their identity — otherwise two
@@ -133,13 +137,11 @@ function TaskViewIcon() {
 	);
 }
 
+// The Start button: Windows' logo, or a picture of the user's own (Bloom's
+// flower variants are gone; a saved one shows Windows' logo).
 function resolveStartIcon(startIcon: string): string {
-	if (startIcon === "bloom-colorful") return "/bloom-colorful.png";
-	if (startIcon === "bloom-golden") return "/bloom-golden.png";
-	if (startIcon === "bloom-biscuit") return "/bloom-biscuit.png";
-	if (startIcon === "windows") return "/windows-11.png";
 	if (startIcon.startsWith("custom:")) return startIcon.slice("custom:".length);
-	return "/bloom.png";
+	return "/windows-11.png";
 }
 
 // Stable module-level constants so object references never change between renders,
@@ -152,7 +154,8 @@ const ITEM_INITIAL = { opacity: 0, scale: 0 };
 const ITEM_ANIMATE = { opacity: 1, scale: 1 };
 const ITEM_EXIT = { opacity: 0, scale: 0 };
 
-// One dot per open window, capped at three.
+// A line under the icon that grows with the open windows (up to three); a
+// short grey one for an app running only in the tray.
 function WindowDots({ count, background }: { count: number; background?: boolean }) {
 	useTranslation();
 	return (
@@ -163,11 +166,38 @@ function WindowDots({ count, background }: { count: number; background?: boolean
 				background ? t("ui.dock.runningInBackground") : tCount("ui.dock.countOpenWindows", count)
 			}
 		>
-			{Array.from({ length: background ? 1 : Math.min(Math.max(count, 1), 3) }, (_, i) => (
-				<div key={i} className={`active-indicator${background ? " background-indicator" : ""}`} />
-			))}
+			<div
+				className={`active-indicator${background ? " background-indicator" : ""}`}
+				style={{ width: background ? 6 : 4 + 4 * Math.min(Math.max(count, 1), 3) }}
+			/>
 		</div>
 	);
+}
+
+/**
+ * A window preview with no picture yet (minimized before Bloom started, or
+ * not capturable): the app's icon on a blank card, so the window can still
+ * be picked or closed from the dock.
+ */
+function PreviewPlaceholder({ icon, name }: { icon: string | null; name: string }) {
+	return (
+		<div className="preview-placeholder">
+			{icon ? (
+				<img className="preview-placeholder-icon" src={icon} alt="" draggable={false} />
+			) : (
+				<span className="preview-placeholder-letter">{name.charAt(0).toUpperCase()}</span>
+			)}
+		</div>
+	);
+}
+
+/** An app with an audio session, as get_audio_sessions lists them. */
+interface MixerSession {
+	pid: number;
+	name: string;
+	process_path: string | null;
+	volume: number;
+	is_muted: boolean;
 }
 
 const Dock = memo(function Dock() {
@@ -185,15 +215,57 @@ const Dock = memo(function Dock() {
 	const [, setIconsTick] = useState(0);
 	const [dockMode, setDockMode] = useState(() => {
 		const raw = localStorage.getItem("bloom-dock-mode") || "smart";
-		if (raw === "auto-hide") return "smart";
+		// "Peek" is now "Se esconde solo" with "hide over the desktop" on.
+		if (raw === "auto-hide" || raw === "peek") return "smart";
 		return raw;
 	});
+	const [dockHideOnDesktop, setDockHideOnDesktop] = useState(
+		() =>
+			localStorage.getItem("bloom-dock-hide-desktop") === "true" ||
+			localStorage.getItem("bloom-dock-mode") === "peek"
+	);
+	// A dock still saved as "peek" (an older version, or onboarding) becomes
+	// "smart" with "hide over the desktop" on, saved here.
+	const applyDockMode = (value: unknown) => {
+		const raw = String(value ?? "smart");
+		if (raw === "peek") {
+			setDockMode("smart");
+			setDockHideOnDesktop(true);
+			for (const [key, v] of [
+				["bloom-dock-hide-desktop", "true"],
+				["bloom-dock-mode", "smart"]
+			]) {
+				localStorage.setItem(key, v);
+				invoke("save_setting", { key, value: v }).catch(console.error);
+			}
+			return;
+		}
+		setDockMode(raw === "auto-hide" ? "smart" : raw);
+	};
 	const [dockPreviewEnabled, setDockPreviewEnabled] = useState(
 		() => localStorage.getItem("bloom-dock-preview-enabled") !== "false"
 	);
 	const [dockShowBackgroundApps, setDockShowBackgroundApps] = useState(
 		() => localStorage.getItem("bloom-dock-show-background-apps") !== "false"
 	);
+	// Game mode with Bloom's resource saver (Settings > Game mode): no edge
+	// reflection while it lasts (the flares are part of the shape and stay).
+	const [gameModeActive, setGameModeActive] = useState(false);
+	const [gameSaverEnabled, setGameSaverEnabled] = useState(
+		() => localStorage.getItem("bloom-game-mode-saver") === "true"
+	);
+	const saverActive = gameModeActive && gameSaverEnabled;
+	useEffect(() => {
+		const unlisten = listen<boolean>("game-mode-changed", (event) =>
+			setGameModeActive(!!event.payload)
+		);
+		invoke<boolean>("get_game_mode")
+			.then((active) => setGameModeActive(!!active))
+			.catch(() => {});
+		return () => {
+			unlisten.then((f) => f());
+		};
+	}, []);
 	const [edgeShineEnabled, setEdgeShineEnabled] = useState(
 		() => localStorage.getItem("bloom-edge-shine-enabled") !== "false"
 	);
@@ -209,6 +281,132 @@ const Dock = memo(function Dock() {
 	const [dockTaskView, setDockTaskView] = useState(
 		() => localStorage.getItem("bloom-dock-task-view") === "true"
 	);
+	const [dockTrayButton, setDockTrayButton] = useState(
+		() => localStorage.getItem("bloom-dock-tray-button") !== "false"
+	);
+	const [dockShowDesktop, setDockShowDesktop] = useState(
+		() => localStorage.getItem("bloom-dock-show-desktop") !== "false"
+	);
+	// The app playing media and its state, for media controls in that app's
+	// window preview (e.g. Spotify), like the taskbar's thumbnail toolbar.
+	const [mediaSource, setMediaSource] = useState<string | null>(null);
+	const [mediaPlaying, setMediaPlaying] = useState(false);
+	const mediaTitleRef = useRef("");
+	useEffect(() => {
+		const unlisten = listen<{ title: string; is_playing: boolean; has_media: boolean }>(
+			"media-update",
+			(event) => {
+				const info = event.payload;
+				setMediaPlaying(!!info.is_playing);
+				if (!info.has_media) {
+					setMediaSource(null);
+					mediaTitleRef.current = "";
+					return;
+				}
+				if (info.title !== mediaTitleRef.current || mediaSource === null) {
+					mediaTitleRef.current = info.title;
+					invoke<string | null>("media_source_name")
+						.then((name) => setMediaSource(name))
+						.catch(() => {});
+				}
+			}
+		);
+		return () => {
+			unlisten.then((f) => f());
+		};
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, []);
+	const isMediaSourceApp = (app: AppInfo) => {
+		if (!mediaSource) return false;
+		const file = app.path.split(/[\\/]/).pop()?.toLowerCase() ?? "";
+		const stem = file.replace(/\.(exe|lnk)$/, "");
+		return stem === mediaSource || app.name.toLowerCase() === mediaSource;
+	};
+	const renderMediaControls = (app: AppInfo) =>
+		isMediaSourceApp(app) ? (
+			<div className="preview-media-controls" onClick={(e) => e.stopPropagation()}>
+				<button
+					type="button"
+					aria-label={t("ui.dock.previousTrack")}
+					onClick={() => invoke("media_previous").catch(() => {})}
+				>
+					<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+						<path d="M6 5h2v14H6zM20 6.2v11.6a1 1 0 0 1-1.5.86L9.6 13.3a1.5 1.5 0 0 1 0-2.6l8.9-5.36A1 1 0 0 1 20 6.2z" />
+					</svg>
+				</button>
+				<button
+					type="button"
+					className="is-main"
+					aria-label={mediaPlaying ? t("notch.calendar.pause") : t("notch.calendar.resume")}
+					onClick={() => {
+						setMediaPlaying((p) => !p);
+						invoke("media_play_pause").catch(() => {});
+					}}
+				>
+					{mediaPlaying ? (
+						<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+							<rect x="6" y="4.5" width="4" height="15" rx="1.2" />
+							<rect x="14" y="4.5" width="4" height="15" rx="1.2" />
+						</svg>
+					) : (
+						<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+							<path d="M7 4.9v14.2a1 1 0 0 0 1.5.86l11.4-7.1a1 1 0 0 0 0-1.72L8.5 4.04A1 1 0 0 0 7 4.9z" />
+						</svg>
+					)}
+				</button>
+				<button
+					type="button"
+					aria-label={t("ui.dock.nextTrack")}
+					onClick={() => invoke("media_next").catch(() => {})}
+				>
+					<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+						<path d="M16 5h2v14h-2zM4 6.2v11.6a1 1 0 0 0 1.5.86l8.9-5.36a1.5 1.5 0 0 0 0-2.6L5.5 5.34A1 1 0 0 0 4 6.2z" />
+					</svg>
+				</button>
+			</div>
+		) : null;
+
+	// Settings > Dock > Icon Size, 24-40 px (28 by default).
+	const [dockIconSize, setDockIconSize] = useState(
+		() => parseInt(localStorage.getItem("bloom-dock-icon-size") ?? "28") || 28
+	);
+	const [dockTone, setDockTone] = useState(() => parseInt(localStorage.getItem("bloom-dock-tone") ?? "0") || 0);
+	// 0% solid to 100% clear (Settings > Appearance).
+	const [dockTransparency, setDockTransparency] = useState(() =>
+		readTransparency(
+			localStorage.getItem("bloom-dock-transparency"),
+			localStorage.getItem("bloom-theme-opacity"),
+			localStorage.getItem("bloom-dock-opacity")
+		)
+	);
+	// Notification-area icons for the "^" panel, and their app icons by path.
+	const [trayIcons, setTrayIcons] = useState<TrayIconEntry[]>([]);
+	const [trayIconImages, setTrayIconImages] = useState<Record<string, string>>({});
+	// The volume mixer beside "^": every app playing sound, with its own level.
+	const [mixerSessions, setMixerSessions] = useState<MixerSession[]>([]);
+	const mixerDraggingRef = useRef<number | null>(null);
+	// The mixer's button pops up when the cursor nears the bottom-right corner.
+	const [mixerCornerNear, setMixerCornerNear] = useState(false);
+	const mixerCornerRef = useRef<HTMLButtonElement>(null);
+	useEffect(() => {
+		let hideTimer: number | null = null;
+		const unlisten = listen<boolean>("dock-corner-near", (e) => {
+			if (hideTimer !== null) {
+				window.clearTimeout(hideTimer);
+				hideTimer = null;
+			}
+			if (e.payload) setMixerCornerNear(true);
+			else
+				hideTimer = window.setTimeout(() => {
+					hideTimer = null;
+					setMixerCornerNear(false);
+				}, 300);
+		});
+		return () => {
+			if (hideTimer !== null) window.clearTimeout(hideTimer);
+			unlisten.then((f) => f());
+		};
+	}, []);
 	const [startIcon, setStartIcon] = useState(
 		() => localStorage.getItem("bloom-start-icon") || "default"
 	);
@@ -218,6 +416,7 @@ const Dock = memo(function Dock() {
 	const [dockExtras, setDockExtras] = useState<DockExtra[]>([]);
 	const [dockExtrasRevision, setDockExtrasRevision] = useState(0);
 	const [isMaximized, setIsMaximized] = useState(false);
+
 	const [previewData, setPreviewData] = useState<{
 		id: string;
 		previews: { hwnd: number; title: string; image: string }[];
@@ -236,6 +435,8 @@ const Dock = memo(function Dock() {
 		app: AppInfo | null;
 		extra?: DockExtra | null;
 		taskView?: boolean;
+		trayOverflow?: boolean;
+		mixer?: boolean;
 	} | null>(null);
 	const [activeSubmenu, setActiveSubmenu] = useState<string | null>(null);
 	const [activeOrder, setActiveOrder] = useState<string[]>([]);
@@ -248,6 +449,9 @@ const Dock = memo(function Dock() {
 	const [isExpanded, setIsExpanded] = useState(false);
 	const [startupAnimating, setStartupAnimating] = useState(false);
 	const [customIcons, setCustomIcons] = useState<Record<string, string>>({});
+	// The icon for a preview card without a picture.
+	const previewIconFor = (app: AppInfo): string | null =>
+		customIcons[app.path] || iconsRef.current[app.path] || app.icon || null;
 	const [toast, setToast] = useState<string | null>(null);
 	const iconPickerTargetRef = useRef<string | null>(null);
 	const toastTimerRef = useRef<any>(null);
@@ -298,14 +502,16 @@ const Dock = memo(function Dock() {
 	const isHidden =
 		!onboardingReveal &&
 		!startupAnimating &&
-		((dockMode === "smart" && isOverlapped && interactionState === "none") ||
-			(dockMode === "peek" && interactionState === "none"));
+		dockMode === "smart" &&
+		(isOverlapped || dockHideOnDesktop) &&
+		interactionState === "none";
 
 	// Adaptive mode (fixed dock only): stretch into a full-width taskbar while a
 	// standard maximized window is in the foreground, so the reserved strip no
 	// longer looks like a cut-out around the centered pill.
 	const isAdaptive =
 		dockAdaptive && dockMode === "fixed" && isMaximized && isExpanded && !isHidden && isVisible;
+	const showDesktopVisible = dockShowDesktop && isExpanded && !isHidden && isVisible;
 	// Nearly full width — 24px margin per side at the visual (scaled) size.
 	// Pre-transform: visual = width * scale, so width = (viewport - 48*scale) / scale.
 	const adaptiveWidth = (viewportWidth - 48 * scale) / scale;
@@ -393,7 +599,7 @@ const Dock = memo(function Dock() {
 			window.removeEventListener("resize", updateRect);
 			observer.disconnect();
 		};
-	}, [pinnedApps, activeApps, isHidden, isExpanded, previewData, scale]);
+	}, [pinnedApps, activeApps, isHidden, isExpanded, isVisible, previewData, scale]);
 
 	useEffect(() => {
 		const init = async () => {
@@ -409,11 +615,9 @@ const Dock = memo(function Dock() {
 
 			setLocale(resolveLanguage(getVal("bloom-language")));
 
+			setDockHideOnDesktop(getVal("bloom-dock-hide-desktop") === "true");
 			const dMode = getVal("bloom-dock-mode", "smart");
-			if (dMode) {
-				const mapped = dMode === "auto-hide" ? "smart" : dMode;
-				setDockMode(mapped);
-			}
+			if (dMode) applyDockMode(dMode);
 
 			const preview = getVal("bloom-dock-preview-enabled", "true");
 			setDockPreviewEnabled(preview === "true");
@@ -429,6 +633,26 @@ const Dock = memo(function Dock() {
 			const adaptive = getVal("bloom-dock-adaptive", "false");
 			setDockAdaptive(adaptive === "true");
 			setDockTaskView(getVal("bloom-dock-task-view", "false") === "true");
+			setDockTrayButton(getVal("bloom-dock-tray-button", "true") !== "false");
+			setDockShowDesktop(getVal("bloom-dock-show-desktop", "true") !== "false");
+			setDockIconSize(parseInt(getVal("bloom-dock-icon-size", "28") ?? "28") || 28);
+			setDockTone(parseInt(getVal("bloom-dock-tone", "0") ?? "0") || 0);
+			const savedTransparency = getVal("bloom-dock-transparency");
+			const transparency = readTransparency(
+				savedTransparency,
+				getVal("bloom-theme-opacity"),
+				getVal("bloom-dock-opacity")
+			);
+			setDockTransparency(transparency);
+			// Older versions kept a share of the theme's opacity: save what it
+			// worked out to, so it no longer follows the theme.
+			if (savedTransparency === null) {
+				localStorage.setItem("bloom-dock-transparency", String(transparency));
+				invoke("save_setting", {
+					key: "bloom-dock-transparency",
+					value: String(transparency)
+				}).catch(console.error);
+			}
 
 			const startIconVal = getVal("bloom-start-icon", "default") || "default";
 			setStartIcon(startIconVal);
@@ -505,7 +729,9 @@ const Dock = memo(function Dock() {
 	}, []);
 
 	useSettingsSync({
-		"bloom-dock-mode": setDockMode,
+		"bloom-dock-mode": applyDockMode,
+		"bloom-dock-hide-desktop": (v: unknown) => setDockHideOnDesktop(String(v) === "true"),
+		"bloom-game-mode-saver": (v: unknown) => setGameSaverEnabled(String(v) === "true"),
 		"bloom-dock-preview-enabled": setDockPreviewEnabled,
 		"bloom-dock-show-background-apps": { set: setDockShowBackgroundApps, defaultValue: true },
 		"bloom-edge-shine-enabled": setEdgeShineEnabled,
@@ -513,6 +739,20 @@ const Dock = memo(function Dock() {
 		"bloom-dock-separator-enabled": setDockSeparatorEnabled,
 		"bloom-dock-adaptive": setDockAdaptive,
 		"bloom-dock-task-view": setDockTaskView,
+		"bloom-dock-tray-button": {
+			set: (v: unknown) => setDockTrayButton(String(v) !== "false"),
+			defaultValue: true
+		},
+		"bloom-dock-icon-size": { set: (v: unknown) => setDockIconSize(Number(v) || 28), defaultValue: 28 },
+		"bloom-dock-show-desktop": {
+			set: (v: unknown) => setDockShowDesktop(String(v) !== "false"),
+			defaultValue: true
+		},
+		"bloom-dock-tone": { set: (v: unknown) => setDockTone(Number(v) || 0), defaultValue: 0 },
+		"bloom-dock-transparency": (v: unknown) => {
+			const n = parseInt(String(v));
+			if (Number.isFinite(n)) setDockTransparency(Math.min(100, Math.max(0, n)));
+		},
 		"bloom-start-icon": setStartIcon,
 		"bloom-scale": setScale,
 		"bloom-language": {
@@ -738,8 +978,11 @@ const Dock = memo(function Dock() {
 		try {
 			if (app.path === "start") {
 				await invoke("open_app", { appName: "start" });
-			} else if (app.is_background && app.tray_ids?.length === 1) {
-				await invoke("activate_tray_icon", { trayId: app.tray_ids[0] });
+			} else if (app.is_background) {
+				// Running only in the tray, with no window: open it as Start
+				// would. The tray icon's own click often opens a side window
+				// (Claude's quick search) rather than the app.
+				await invoke("open_app", { appName: app.path });
 			} else if (app.all_hwnds && app.all_hwnds.length > 1) {
 				// Several windows: bring the most recent forward, then cycle.
 				await invoke("focus_app_windows", { hwnds: app.all_hwnds.map(([hwnd]) => hwnd) });
@@ -831,6 +1074,105 @@ const Dock = memo(function Dock() {
 		}
 	};
 
+	// The "^" button: list the notification-area icons, which Windows' hidden
+	// taskbar no longer shows, in a menu above the button.
+	const openTrayOverflow = async (e: React.MouseEvent<HTMLElement>) => {
+		e.stopPropagation();
+		const r = e.currentTarget.getBoundingClientRect();
+		if (contextMenu?.trayOverflow) {
+			closeMenu();
+			return;
+		}
+		const icons = await invoke<TrayIconEntry[]>("get_tray_icons").catch(() => [] as TrayIconEntry[]);
+		setTrayIcons(icons);
+		// Centered over the button (the panel is about 220px wide); the menu
+		// placement keeps it inside the window near the screen edge.
+		// From the dock's top edge, not the button's: the button sits inside the
+		// dock, and a panel ending at the button covered the dock below it.
+		const dockTop = dockRef.current?.getBoundingClientRect().top ?? r.top;
+		setContextMenu({
+			x: r.left + r.width / 2 - 110 * scale,
+			y: Math.min(r.top, dockTop),
+			app: null,
+			trayOverflow: true
+		});
+		for (const icon of icons) {
+			if (trayIconImages[icon.path] || iconsRef.current[icon.path]) continue;
+			invoke<string | null>("get_app_icon", { path: icon.path, name: null, hwnd: null })
+				.then((src) => {
+					if (src) setTrayIconImages((prev) => ({ ...prev, [icon.path]: src }));
+				})
+				.catch(() => {});
+		}
+	};
+
+	const refreshMixer = useCallback(() => {
+		invoke<MixerSession[]>("get_audio_sessions")
+			.then((list) =>
+				setMixerSessions((prev) => {
+					const dragging = mixerDraggingRef.current;
+					return list.map((session) => {
+						const local = dragging === session.pid ? prev.find((p) => p.pid === session.pid) : null;
+						return local ? { ...session, volume: local.volume, is_muted: local.is_muted } : session;
+					});
+				})
+			)
+			.catch(() => setMixerSessions([]));
+	}, []);
+	useEffect(() => {
+		if (!contextMenu?.mixer) return;
+		refreshMixer();
+		const timer = window.setInterval(refreshMixer, 1500);
+		const clearDrag = () => {
+			mixerDraggingRef.current = null;
+		};
+		window.addEventListener("pointerup", clearDrag);
+		return () => {
+			window.clearInterval(timer);
+			window.removeEventListener("pointerup", clearDrag);
+		};
+	}, [contextMenu?.mixer, refreshMixer]);
+	// Icons for the mixer's apps, by their executable.
+	useEffect(() => {
+		for (const session of mixerSessions) {
+			const path = session.process_path;
+			if (!path || trayIconImages[path] || iconsRef.current[path]) continue;
+			invoke<string | null>("get_app_icon", { path, name: null, hwnd: null })
+				.then((src) => {
+					if (src) setTrayIconImages((prev) => ({ ...prev, [path]: src }));
+				})
+				.catch(() => {});
+		}
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [mixerSessions]);
+	const sendMixerVolume = useTrailingThrottle((pid: number, volume: number) => {
+		invoke("set_app_volume", { pid, volume }).catch(() => {});
+	}, 60);
+	const setMixerVolume = (pid: number, volume: number) => {
+		mixerDraggingRef.current = pid;
+		setMixerSessions((prev) =>
+			prev.map((s) => (s.pid === pid ? { ...s, volume, is_muted: volume === 0 ? s.is_muted : false } : s))
+		);
+		sendMixerVolume(pid, volume);
+	};
+	const toggleMixerMute = (session: MixerSession) => {
+		const muted = !session.is_muted;
+		setMixerSessions((prev) => prev.map((s) => (s.pid === session.pid ? { ...s, is_muted: muted } : s)));
+		invoke("set_app_mute", { pid: session.pid, muted }).catch(() => {});
+	};
+	const openMixer = (e: React.MouseEvent<HTMLElement>) => {
+		e.stopPropagation();
+		const r = e.currentTarget.getBoundingClientRect();
+		if (contextMenu?.mixer) {
+			closeMenu();
+			return;
+		}
+		// Above the button, kept inside the window by the menu placement.
+		// Never lower than the dock's top edge, so the panel doesn't cover it.
+		const dockTop = dockRef.current?.getBoundingClientRect().top ?? r.top;
+		setContextMenu({ x: r.right - 260 * scale, y: Math.min(r.top, dockTop), app: null, mixer: true });
+	};
+
 	const handleContextMenu = (e: React.MouseEvent, app: AppInfo | null) => {
 		e.stopPropagation();
 		e.preventDefault();
@@ -899,17 +1241,59 @@ const Dock = memo(function Dock() {
 			return;
 		}
 		const margin = 8;
-		const r = menuRef.current.getBoundingClientRect();
+		// The panels open with a scale-in animation: measured mid-animation the
+		// box came out ~10% short, which placed the panel low enough to cover
+		// the dock. Undo the animation's scale to get the size it settles at.
+		const el = menuRef.current;
+		const box = el.getBoundingClientRect();
+		const transform = getComputedStyle(el).transform;
+		const animScale =
+			transform && transform !== "none" ? Math.abs(new DOMMatrix(transform).a) || 1 : 1;
+		const r = { width: box.width / animScale, height: box.height / animScale };
 		setMenuPos({
 			left: Math.max(margin, Math.min(contextMenu.x, window.innerWidth - r.width - margin)),
 			top: Math.max(margin, contextMenu.y - r.height - margin)
 		});
-	}, [contextMenu, scale]);
+		// The mixer and "^" lists arrive after the menu opens; re-place it then
+		// so it grows upward instead of past the bottom of the window.
+	}, [contextMenu, scale, mixerSessions.length, trayIcons.length]);
 
+	// The menu's box as it settles: the panels' opening animation scales them
+	// down at first, and a region or click area taken from that box left the
+	// panel's top cut off for a moment.
+	const settledMenuRect = (): RegionRect | null => {
+		const el = menuRef.current;
+		if (!el) return null;
+		const box = el.getBoundingClientRect();
+		const transform = getComputedStyle(el).transform;
+		const animScale =
+			transform && transform !== "none" ? Math.abs(new DOMMatrix(transform).a) || 1 : 1;
+		return {
+			x: menuPos?.left ?? box.left,
+			y: menuPos?.top ?? box.top,
+			width: box.width / animScale,
+			height: box.height / animScale
+		};
+	};
+
+	// The hidden icons and mixer panels pop in and fold away like Bloom's
+	// other surfaces, so closing one waits for its short exit animation.
+	const [menuClosing, setMenuClosing] = useState(false);
+	const closingMenuRef = useRef<typeof contextMenu>(null);
 	const closeMenu = () => {
-		setContextMenu(null);
 		setActiveSubmenu(null);
 		invoke("set_menu_open", { open: false, rect: null }).catch(() => {});
+		if (contextMenu && (contextMenu.trayOverflow || contextMenu.mixer)) {
+			closingMenuRef.current = contextMenu;
+			setMenuClosing(true);
+			window.setTimeout(() => {
+				// A menu opened meanwhile stays.
+				setContextMenu((current) => (current === closingMenuRef.current ? null : current));
+				setMenuClosing(false);
+			}, 170);
+			return;
+		}
+		setContextMenu(null);
 	};
 
 	const closePopup = () => {
@@ -933,6 +1317,11 @@ const Dock = memo(function Dock() {
 
 	// The tallest the expanded bar has been, which sets the region's bottom band.
 	const dockBandHeightRef = useRef(0);
+	// The corner "Show desktop" strip: shown with the dock, as tall as its bar,
+	// and reported to the backend so that corner takes clicks (see services.rs).
+	const showDesktopRef = useRef<HTMLDivElement>(null);
+	const [dockBarHeight, setDockBarHeight] = useState(0);
+	const reportedShowDesktopRef = useRef("");
 	const sendDockRegion = useMemo(
 		() =>
 			createRegionSender((rects) => {
@@ -952,6 +1341,37 @@ const Dock = memo(function Dock() {
 		const bar = dockRef.current?.getBoundingClientRect();
 		if (bar && isExpanded && !isHidden && isVisible) {
 			dockBandHeightRef.current = Math.max(dockBandHeightRef.current, bar.height);
+			if (Math.abs(bar.height - dockBarHeight) > 0.5) setDockBarHeight(bar.height);
+		}
+		// The corner's clickable area: the Show desktop strip, plus the mixer
+		// button while it's up (one rectangle covering both).
+		const stripBox = showDesktopRef.current?.getBoundingClientRect();
+		const mixerBox = mixerCornerRef.current?.getBoundingClientRect();
+		const strip =
+			stripBox && mixerBox
+				? (() => {
+						const left = Math.min(stripBox.left, mixerBox.left);
+						const top = Math.min(stripBox.top, mixerBox.top);
+						return {
+							x: left,
+							y: top,
+							width: Math.max(stripBox.right, mixerBox.right) - left,
+							height: Math.max(stripBox.bottom, mixerBox.bottom) - top
+						};
+					})()
+				: (stripBox ?? mixerBox ?? null);
+		const stripRect = strip
+			? {
+					x: Math.round(strip.x),
+					y: Math.round(strip.y),
+					width: Math.round(strip.width),
+					height: Math.round(strip.height)
+				}
+			: null;
+		const stripKey = JSON.stringify(stripRect);
+		if (stripKey !== reportedShowDesktopRef.current) {
+			reportedShowDesktopRef.current = stripKey;
+			invoke("update_show_desktop_rect", { rect: stripRect }).catch(() => {});
 		}
 		const band = (dockBandHeightRef.current || 72 * scale) + 64 * scale;
 		const wanted: RegionRect[] = [
@@ -960,12 +1380,14 @@ const Dock = memo(function Dock() {
 		if (isDragging) {
 			wanted.push({ x: 0, y: 0, width: window.innerWidth, height: window.innerHeight });
 		}
+		const menuRect = settledMenuRect();
+		if (menuRect) wanted.push(padRect(menuRect, 34));
 		wanted.push(
 			...measureElements([
 				[".preview-tooltip", 40],
-				[".context-menu", 34],
 				[".submenu", 34],
-				[".dock-toast", 20]
+				[".dock-toast", 20],
+				[".dock-mixer-corner", 12]
 			])
 		);
 		// The Add App popup grows from scaleY 0, and that animation doesn't
@@ -986,8 +1408,9 @@ const Dock = memo(function Dock() {
 		let open = false;
 		let rect = null;
 
-		if (contextMenu && menuRef.current) {
-			const r = menuRef.current.getBoundingClientRect();
+		const settled = contextMenu ? settledMenuRect() : null;
+		if (contextMenu && settled) {
+			const r = settled;
 			rect = {
 				x: Math.round(r.x),
 				y: Math.round(r.y),
@@ -1236,11 +1659,40 @@ const Dock = memo(function Dock() {
 
 		if (hoveredApp && !isDragging) {
 			const app = dockItems.find((a) => itemKey(a) === hoveredApp);
-			if (app && app.is_running && !app.is_background) {
-				const hwndsToCapture = app.all_hwnds || (app.hwnd ? [[app.hwnd, app.name]] : []);
+			// Every app but Start: one the dock thinks is closed or in the
+			// background may have windows the last poll hasn't seen.
+			if (app && app.path !== "start") {
+				const known: [number, string][] =
+					app.all_hwnds && app.all_hwnds.length > 0
+						? app.all_hwnds
+						: app.hwnd
+							? [[app.hwnd, app.name]]
+							: [];
 
 				previewTimerRef.current = setTimeout(async () => {
 					try {
+						// The dock's list is refreshed on a timer, so a window opened
+						// (or restored from the tray) since the last poll isn't in it
+						// yet. Look the app's windows up again now, so its preview
+						// shows without opening it first.
+						let hwndsToCapture = known;
+						try {
+							const fresh = await invoke<AppInfo[]>("get_active_windows");
+							const match = fresh.find((w) => isSameApp(app, w));
+							const found =
+								match?.all_hwnds && match.all_hwnds.length > 0
+									? match.all_hwnds
+									: match?.hwnd
+										? ([[match.hwnd, match.name]] as [number, string][])
+										: [];
+							const seen = new Set(found.map(([hwnd]) => hwnd));
+							hwndsToCapture = [...found, ...known.filter(([hwnd]) => !seen.has(hwnd))];
+						} catch {}
+						if (hoveredAppRef.current !== itemKey(app)) return;
+						if (hwndsToCapture.length === 0) {
+							setPreviewData(null);
+							return;
+						}
 						const results = await Promise.all(
 							hwndsToCapture.map(async ([hwnd, title]) => {
 								try {
@@ -1289,7 +1741,7 @@ const Dock = memo(function Dock() {
 
 	const iconVariants = {
 		idle: { y: 0, scale: 1 },
-		hover: { y: -5, scale: 1.1 },
+		hover: { y: -8, scale: 1.15 },
 		drag: { y: -10, scale: 1.1, opacity: 0.8 },
 		tap: { scale: 0.95 }
 	};
@@ -1335,7 +1787,19 @@ const Dock = memo(function Dock() {
 	);
 
 	return (
-		<div className={`dock-container ${isDragging ? "dragging" : ""}`} onClick={closeMenu}>
+		<div
+			className={`dock-container ${isDragging ? "dragging" : ""}`}
+			onClick={closeMenu}
+			// The dock's tone and opacity, also for its panels (hidden icons,
+			// mixer), which sit outside the dock itself.
+			style={
+				{
+					"--dock-mix": Math.abs(dockTone) / 100,
+					"--dock-target": dockTone < 0 ? 0 : 255,
+					"--dock-alpha": transparencyAlpha(dockTransparency)
+				} as React.CSSProperties
+			}
+		>
 			<div
 				style={{
 					width: "100%",
@@ -1348,6 +1812,8 @@ const Dock = memo(function Dock() {
 				<motion.div
 					ref={dockRef}
 					layout
+					// Dock-only tone and opacity on top of the theme (see Dock.css).
+					data-dock-tone="custom"
 					className={`dock ${isExpanded && !isHidden ? "dock-expanded" : ""} ${isImpacted && !isExpanded && !isHidden ? "dock-impacted" : ""} ${dockIconOnly ? "dock-icon-only" : ""} ${isAdaptive ? "dock-adaptive" : ""}`}
 					onMouseEnter={() => setIsDockHovered(true)}
 					onMouseLeave={() => {
@@ -1370,8 +1836,9 @@ const Dock = memo(function Dock() {
 						width:
 							isExpanded && !isHidden && isVisible ? (isAdaptive ? adaptiveWidth : "auto") : 34,
 						height: isExpanded && !isHidden && isVisible ? "auto" : 34,
-						borderTopLeftRadius: (isImpacted || isExpanded) && !isHidden && isVisible ? 18 : 17,
-						borderTopRightRadius: (isImpacted || isExpanded) && !isHidden && isVisible ? 18 : 17,
+						// A shelf, with softly rounded top corners while it's out.
+						borderTopLeftRadius: (isImpacted || isExpanded) && !isHidden && isVisible ? 16 : 17,
+						borderTopRightRadius: (isImpacted || isExpanded) && !isHidden && isVisible ? 16 : 17,
 						borderBottomLeftRadius: (isImpacted || isExpanded) && !isHidden && isVisible ? 0 : 17,
 						borderBottomRightRadius: (isImpacted || isExpanded) && !isHidden && isVisible ? 0 : 17,
 						opacity: isVisible ? 1 : 0,
@@ -1389,17 +1856,30 @@ const Dock = memo(function Dock() {
 						opacity: { type: "tween", duration: 0.2 },
 						scale: { duration: 0 }
 					}}
-					style={{ originX: 0.5, originY: 1, minWidth: 34 }}
+					style={
+						{
+							originX: 0.5,
+							originY: 1,
+							minWidth: 34,
+							"--dock-mix": Math.abs(dockTone) / 100,
+							"--dock-target": dockTone < 0 ? 0 : 255,
+							"--dock-alpha": transparencyAlpha(dockTransparency),
+							"--dock-icon-size": `${Math.min(40, Math.max(24, dockIconSize))}px`
+							// CSS custom properties aren't part of motion's style type.
+						} as any
+					}
 					onContextMenu={(e) => handleContextMenu(e, null)}
 				>
 					<EdgeSurface
 						edge="bottom"
-						flares={isExpanded && !isHidden}
-						reflective={edgeShineEnabled}
+						flares={false}
+						reflective={edgeShineEnabled && !saverActive}
 						resolutionScale={scale}
 					/>
+					{/* Out while the dock is away for a full-screen window, so the icons
+					    come back with the dock instead of being squeezed and stretched. */}
 					<AnimatePresence>
-						{isExpanded && (
+						{isExpanded && isVisible && (
 							<motion.div
 								key="dock-content"
 								initial={{ opacity: 0 }}
@@ -1410,6 +1890,9 @@ const Dock = memo(function Dock() {
 							>
 								{startItem && (
 									<motion.div
+										// Moves with the apps when they come and go (the shelf is
+										// full width and centred), so the apps never slide over it.
+										layout="position"
 										initial={{ opacity: 0, scale: 0 }}
 										animate={{ opacity: 1, scale: 1 }}
 										transition={{
@@ -1462,6 +1945,7 @@ const Dock = memo(function Dock() {
 								{dockTaskView && (
 									<motion.div
 										key="task-view"
+										layout="position"
 										initial={{ opacity: 0, scale: 0 }}
 										animate={{ opacity: 1, scale: 1 }}
 										exit={{ opacity: 0, scale: 0, transition: { duration: 0.12 } }}
@@ -1506,7 +1990,8 @@ const Dock = memo(function Dock() {
 								{dockExtrasPosition === "left" && dockExtras.length > 0 && (
 									<>
 										{dockExtras.map((extra) => renderExtra(extra))}
-										<div
+										<motion.div
+											layout="position"
 											className="dock-app-divider"
 											role="separator"
 											aria-orientation="vertical"
@@ -1584,10 +2069,14 @@ const Dock = memo(function Dock() {
 																			className="preview-item"
 																			onClick={(e) => { e.stopPropagation(); invoke("focus_window", { hwnd: prev.hwnd }); }}
 																		>
-																			<img
-																				src={prev.image}
-																				alt={t("dock.preview.imageAlt", { index: idx })}
-																			/>
+																			{prev.image ? (
+																				<img
+																					src={prev.image}
+																					alt={t("dock.preview.imageAlt", { index: idx })}
+																				/>
+																			) : (
+																				<PreviewPlaceholder icon={previewIconFor(app)} name={app.name} />
+																			)}
 																			<div className="preview-label">{prev.title || app.name}</div>
 																			<button
 																				className="preview-close-btn"
@@ -1610,6 +2099,7 @@ const Dock = memo(function Dock() {
 																		</div>
 																	))}
 																</div>
+																{renderMediaControls(app)}
 															</motion.div>
 														)}
 												</AnimatePresence>
@@ -1654,9 +2144,7 @@ const Dock = memo(function Dock() {
 															iconsRef.current[cacheKey] ||
 															(allowPathFallback && iconsRef.current[app.path]) ||
 															app.icon ||
-															(app.path === "bloom-settings"
-																? "/bloom-settings-sliders.png"
-																: undefined);
+															undefined;
 
 														const isBloomOrSettings =
 															app.name.toLowerCase() === "settings" ||
@@ -1664,11 +2152,11 @@ const Dock = memo(function Dock() {
 															app.path.toLowerCase().includes("bloom.exe");
 
 														return icon ? (
-															<img
+															<DockIconImg
 																src={icon}
 																alt={app.name}
 																className={
-																	icon === "/bloom-settings-sliders.png"
+																	icon === "/alice-settings.png"
 																		? "bloom-settings-icon"
 																		: isBloomOrSettings && app.path !== "bloom-settings"
 																			? "bloom-icon-img"
@@ -1681,7 +2169,9 @@ const Dock = memo(function Dock() {
 														);
 													})()}
 												</motion.div>
-												{app.is_running && (dockShowBackgroundApps || !app.is_background) && (
+												{/* A pinned app counts as open only with a window; one left
+												    in the tray shows no dot, like a closed app. */}
+												{app.is_running && !app.is_background && (
 													<WindowDots
 														count={app.all_hwnds?.length ?? 1}
 														background={app.is_background}
@@ -1695,7 +2185,8 @@ const Dock = memo(function Dock() {
 								{dockSeparatorEnabled &&
 									unpinnedItems.length > 0 &&
 									(pinnedItems.length > 0 || startItem) && (
-										<div
+										<motion.div
+											layout="position"
 											className="dock-app-divider"
 											role="separator"
 											aria-orientation="vertical"
@@ -1761,10 +2252,14 @@ const Dock = memo(function Dock() {
 																	className="preview-item"
 																	onClick={(e) => { e.stopPropagation(); invoke("focus_window", { hwnd: prev.hwnd }); }}
 																>
-																	<img
-																		src={prev.image}
-																		alt={t("dock.preview.imageAlt", { index: idx })}
-																	/>
+																	{prev.image ? (
+																		<img
+																			src={prev.image}
+																			alt={t("dock.preview.imageAlt", { index: idx })}
+																		/>
+																	) : (
+																		<PreviewPlaceholder icon={previewIconFor(app)} name={app.name} />
+																	)}
 																	<div className="preview-label">{prev.title || app.name}</div>
 																	<button
 																		className="preview-close-btn"
@@ -1787,6 +2282,7 @@ const Dock = memo(function Dock() {
 																</div>
 															))}
 														</div>
+														{renderMediaControls(app)}
 													</motion.div>
 												)}
 										</AnimatePresence>
@@ -1826,19 +2322,17 @@ const Dock = memo(function Dock() {
 													iconsRef.current[cacheKey] ||
 													(allowPathFallback && iconsRef.current[app.path]) ||
 													app.icon ||
-													(app.path === "bloom-settings"
-														? "/bloom-settings-sliders.png"
-														: undefined);
+													undefined;
 												const isBloomOrSettings =
 													app.name.toLowerCase() === "settings" ||
 													app.name.toLowerCase() === "bloom" ||
 													app.path.toLowerCase().includes("bloom.exe");
 												return icon ? (
-													<img
+													<DockIconImg
 														src={icon}
 														alt={app.name}
 														className={
-															icon === "/bloom-settings-sliders.png"
+															icon === "/alice-settings.png"
 																? "bloom-settings-icon"
 																: isBloomOrSettings && app.path !== "bloom-settings"
 																	? "bloom-icon-img"
@@ -1862,7 +2356,8 @@ const Dock = memo(function Dock() {
 
 								{dockExtrasPosition === "right" && dockExtras.length > 0 && (
 									<>
-										<div
+										<motion.div
+											layout="position"
 											className="dock-app-divider"
 											role="separator"
 											aria-orientation="vertical"
@@ -1870,16 +2365,140 @@ const Dock = memo(function Dock() {
 										{dockExtras.map((extra) => renderExtra(extra))}
 									</>
 								)}
+
+								{dockTrayButton && (
+									<motion.div
+										layout="position"
+										className="dock-icon-wrapper dock-tray-button"
+										role="button"
+										aria-label={t("ui.dock.hiddenIcons")}
+										aria-expanded={!!contextMenu?.trayOverflow}
+										onMouseEnter={() => setHoveredApp("__tray-overflow")}
+										onMouseLeave={() => {
+											setHoveredApp(null);
+											setPressedApp(null);
+										}}
+										onContextMenu={(e) => {
+											e.preventDefault();
+											e.stopPropagation();
+										}}
+										onClick={(e) => void openTrayOverflow(e)}
+									>
+										{hoveredApp === "__tray-overflow" && !contextMenu && (
+											<div className="tooltip">{t("ui.dock.hiddenIcons")}</div>
+										)}
+										<motion.div
+											className="dock-icon"
+											variants={iconVariants}
+											animate={
+												pressedApp === "__tray-overflow"
+													? "tap"
+													: hoveredApp === "__tray-overflow"
+														? "hover"
+														: "idle"
+											}
+											onPointerDown={() => setPressedApp("__tray-overflow")}
+											onPointerUp={() => setPressedApp(null)}
+											onPointerCancel={() => setPressedApp(null)}
+										>
+											<svg
+												width="18"
+												height="18"
+												viewBox="0 0 24 24"
+												fill="none"
+												stroke="currentColor"
+												strokeWidth="2.4"
+												strokeLinecap="round"
+												strokeLinejoin="round"
+												aria-hidden="true"
+												style={{
+													transform: contextMenu?.trayOverflow ? "rotate(180deg)" : undefined,
+													transition: "transform 0.2s ease"
+												}}
+											>
+												<path d="m6 15 6-6 6 6" />
+											</svg>
+										</motion.div>
+									</motion.div>
+								)}
+
 							</motion.div>
 						)}
 					</AnimatePresence>
 				</motion.div>
 			</div>
 
+			{/* The volume mixer's button, popping up beside the Show desktop strip
+			    when the cursor nears the bottom-right corner. */}
+			<AnimatePresence>
+				{(mixerCornerNear || contextMenu?.mixer) && (
+					<motion.button
+						key="dock-mixer-corner"
+						ref={mixerCornerRef}
+						type="button"
+						className={`dock-mixer-corner ${contextMenu?.mixer ? "open" : ""}`}
+						aria-label={t("ui.dock.appVolumes")}
+						title={t("ui.dock.appVolumes")}
+						style={{ bottom: ((dockBarHeight || 56 * scale) - 36 * scale) / 2 / scale }}
+						// Rises from below the screen's edge, like it comes out of the shelf.
+						initial={{ opacity: 0, scale: 0.85, y: 22 }}
+						animate={{ opacity: 1, scale: 1, y: 0 }}
+						exit={{ opacity: 0, scale: 0.85, y: 22 }}
+						transition={{ type: "spring", stiffness: 480, damping: 26 }}
+						onClick={(e) => openMixer(e)}
+						onContextMenu={(e) => {
+							e.preventDefault();
+							e.stopPropagation();
+						}}
+					>
+						<svg
+							width="18"
+							height="18"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							strokeWidth="2.2"
+							strokeLinecap="round"
+							aria-hidden="true"
+						>
+							<path d="M6 4v16M12 4v16M18 4v16" opacity="0.45" />
+							<path d="M4 15h4M10 8h4M16 12h4" />
+						</svg>
+					</motion.button>
+				)}
+			</AnimatePresence>
+
+			{/* "Show desktop", like the taskbar's: pinned to the screen's
+			    bottom-right corner whatever the dock's width, as tall as the bar. */}
+			{showDesktopVisible && (
+				<div
+					ref={showDesktopRef}
+					className="dock-show-desktop"
+					role="button"
+					aria-label={t("ui.dock.showDesktop")}
+					style={{ height: dockBarHeight || 56 * scale }}
+					onMouseEnter={() => setHoveredApp("__show-desktop")}
+					onMouseLeave={() => setHoveredApp(null)}
+					onContextMenu={(e) => {
+						e.preventDefault();
+						e.stopPropagation();
+					}}
+					onClick={(e) => {
+						e.stopPropagation();
+						closeMenu();
+						invoke("show_desktop").catch(showActionError);
+					}}
+				>
+					{hoveredApp === "__show-desktop" && !contextMenu && (
+						<div className="tooltip">{t("ui.dock.showDesktop")}</div>
+					)}
+				</div>
+			)}
+
 			{contextMenu && (
 				<div
 					ref={menuRef}
-					className="context-menu"
+					className={`context-menu${contextMenu.trayOverflow || contextMenu.mixer ? " panel-pop" : ""}${menuClosing && contextMenu === closingMenuRef.current ? " closing" : ""}`}
 					style={{
 						left: (menuPos?.left ?? contextMenu.x) / scale,
 						top: (menuPos?.top ?? contextMenu.y) / scale,
@@ -1890,6 +2509,8 @@ const Dock = memo(function Dock() {
 				>
 					{!contextMenu.extra &&
 						!contextMenu.taskView &&
+						!contextMenu.trayOverflow &&
+						!contextMenu.mixer &&
 						(!contextMenu.app || contextMenu.app.path === "start") && (
 							<div
 								style={{
@@ -1927,7 +2548,121 @@ const Dock = memo(function Dock() {
 								<div className="menu-divider" />
 							</div>
 						)}
-					{contextMenu.extra ? (
+					{contextMenu.mixer ? (
+						<div className="dock-mixer">
+							<div className="tray-overflow-title">{t("ui.dock.appVolumes")}</div>
+							<div
+								className="tray-overflow-list"
+								// Only the room above the button: the panel never covers the dock.
+								style={{ maxHeight: Math.max(96, (contextMenu.y - 16) / scale - 60) }}
+							>
+								{mixerSessions.length === 0 ? (
+									<div className="tray-overflow-empty">{t("ui.dock.noAppSound")}</div>
+								) : (
+									mixerSessions.map((session) => {
+										const src =
+											(session.process_path &&
+												(trayIconImages[session.process_path] ||
+													iconsRef.current[session.process_path])) ||
+											null;
+										const level = session.is_muted ? 0 : session.volume;
+										return (
+											<div key={session.pid} className="dock-mixer-row">
+												<button
+													type="button"
+													className={`dock-mixer-app ${session.is_muted ? "muted" : ""}`}
+													title={session.is_muted ? t("ui.dock.unmute") : t("ui.dock.mute")}
+													onClick={() => toggleMixerMute(session)}
+												>
+													{src ? (
+														<DockIconImg src={src} alt="" draggable={false} />
+													) : (
+														<span className="tray-overflow-fallback">{session.name[0]}</span>
+													)}
+												</button>
+												<div className="dock-mixer-body">
+													<div className="dock-mixer-head">
+														<span className="tray-overflow-name">{session.name}</span>
+														<span className="dock-mixer-value">{Math.round(level * 100)}%</span>
+													</div>
+													<div
+														className="dock-mixer-track"
+														onWheel={(e) => {
+															e.stopPropagation();
+															const step = e.deltaY < 0 ? 0.04 : -0.04;
+															setMixerVolume(
+																session.pid,
+																Math.min(1, Math.max(0, Math.round((level + step) * 100) / 100))
+															);
+															window.setTimeout(() => {
+																if (mixerDraggingRef.current === session.pid)
+																	mixerDraggingRef.current = null;
+															}, 400);
+														}}
+													>
+														<div className="dock-mixer-fill" style={{ width: `${level * 100}%` }} />
+														<input
+															type="range"
+															min={0}
+															max={1}
+															step={0.01}
+															value={level}
+															aria-label={session.name}
+															onChange={(e) => setMixerVolume(session.pid, parseFloat(e.target.value))}
+														/>
+													</div>
+												</div>
+											</div>
+										);
+									})
+								)}
+							</div>
+						</div>
+					) : contextMenu.trayOverflow ? (
+						<div className="tray-overflow">
+							<div className="tray-overflow-title">{t("ui.dock.hiddenIcons")}</div>
+							<div
+								className="tray-overflow-list"
+								// Only the room above the button (less the title and the hint):
+								// the panel never covers the dock.
+								style={{ maxHeight: Math.max(96, (contextMenu.y - 16) / scale - 112) }}
+							>
+								{trayIcons.length === 0 ? (
+									<div className="tray-overflow-empty">{t("ui.dock.noTrayIcons")}</div>
+								) : (
+									trayIcons.map((icon, index) => {
+										const src = trayIconImages[icon.path] || iconsRef.current[icon.path];
+										return (
+											<div
+												key={icon.key}
+												style={{ "--i": Math.min(index, 12) } as React.CSSProperties}
+												className={`menu-item tray-overflow-item ${icon.hidden ? "is-hidden" : ""}`}
+												title={icon.name}
+												onClick={() => {
+													closeMenu();
+													invoke("activate_tray_icon", { trayId: icon.key }).catch(showActionError);
+												}}
+												onContextMenu={(e) => {
+													e.preventDefault();
+													e.stopPropagation();
+													void openTrayMenu(icon.key);
+												}}
+											>
+												{src ? (
+													<DockIconImg src={src} alt="" draggable={false} />
+												) : (
+													<span className="tray-overflow-fallback">{icon.name[0]}</span>
+												)}
+												<span className="tray-overflow-name">{icon.name}</span>
+											</div>
+										);
+									})
+								)}
+							</div>
+							<div className="menu-divider" />
+							<div className="tray-overflow-hint">{t("ui.dock.trayRightClickHint")}</div>
+						</div>
+					) : contextMenu.extra ? (
 						<>
 							<div
 								className="menu-item"

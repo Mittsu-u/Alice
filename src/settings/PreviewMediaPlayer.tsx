@@ -183,10 +183,11 @@ export function PreviewMediaPlayer({
 						<button
 							type="button"
 							className="cmp-btn cmp-btn-side"
-							aria-label={t("ui.previewMediaPlayer.showSampleVolume")}
-							onClick={() => onVolumeExpandedChange(!volumeExpanded)}
+							aria-label={t("ui.previewMediaPlayer.sampleAudioOutput")}
+							title={t("ui.previewMediaPlayer.sampleAudioOutput")}
+							onClick={() => setOutputOpen((value) => !value)}
 						>
-							<SpeakerIcon size={22} muted={volume === 0} />
+							<HeadphonesIcon size={22} />
 						</button>
 						<div className="cmp-main-controls">
 							<span className="settings-preview-compact-controls">{controls}</span>
@@ -194,11 +195,10 @@ export function PreviewMediaPlayer({
 						<button
 							type="button"
 							className="cmp-btn cmp-btn-side"
-							aria-label={t("ui.previewMediaPlayer.sampleAudioOutput")}
-							title={t("ui.previewMediaPlayer.sampleAudioOutput")}
-							onClick={() => setOutputOpen((value) => !value)}
+							aria-label={t("ui.previewMediaPlayer.showSampleVolume")}
+							onClick={() => onVolumeExpandedChange(!volumeExpanded)}
 						>
-							<HeadphonesIcon size={22} />
+							<SpeakerIcon size={22} muted={volume === 0} />
 						</button>
 					</div>
 					{volumeExpanded && <div className="cmp-expand">{volumeSlider}</div>}

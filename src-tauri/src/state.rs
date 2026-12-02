@@ -22,6 +22,9 @@ pub static TRAY_INTERACTION_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 pub static DOCK_RECT: Mutex<Option<IntRect>> = Mutex::new(None);
+/// The dock's "Show desktop" strip in the screen's bottom-right corner, in dock
+/// window CSS px; None while it isn't shown. Kept interactive like the bar.
+pub static SHOW_DESKTOP_RECT: Mutex<Option<IntRect>> = Mutex::new(None);
 /// Expanded bar geometry, independent of the animated hit area and previews.
 pub static DOCK_OVERLAP_RECT: Mutex<Option<IntRect>> = Mutex::new(None);
 pub static NOTCH_RECT: Mutex<Option<IntRect>> = Mutex::new(None);

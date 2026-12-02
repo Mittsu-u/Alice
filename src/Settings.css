@@ -34,10 +34,10 @@ body {
 	background: var(--bg-color);
 	backdrop-filter: blur(25px) saturate(200%);
 	-webkit-backdrop-filter: blur(25px) saturate(200%);
-	border-radius: 12px;
+	border-radius: 8px;
 	overflow: hidden;
-	border: 1px solid var(--bloom-border, rgba(255, 255, 255, 0.12));
-	box-shadow: 0 4px 24px rgba(0, 0, 0, 0.4);
+	/* Windows draws the window's border and shadow. */
+	border: none;
 	cursor: default; /* Reset cursor for whole container */
 }
 
@@ -108,10 +108,38 @@ body {
 }
 
 .settings-sidebar-intro {
+	position: relative;
 	display: flex;
 	flex-direction: column;
 	gap: 2px;
 	padding: 8px 12px 18px;
+}
+
+.settings-power-btn {
+	position: absolute;
+	top: 8px;
+	right: 6px;
+	width: 28px;
+	height: 28px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	border: none;
+	border-radius: 50%;
+	background: transparent;
+	color: #ff453a;
+	cursor: pointer;
+	transition:
+		background 0.15s ease,
+		transform 0.1s ease;
+}
+
+.settings-power-btn:hover {
+	background: rgba(255, 69, 58, 0.14);
+}
+
+.settings-power-btn:active {
+	transform: scale(0.92);
 }
 
 .settings-sidebar-intro strong {
@@ -672,6 +700,11 @@ body {
 	border: 1px solid var(--bloom-border, rgba(255, 255, 255, 0.05));
 }
 
+/* Groups that follow each other without a label still get room to breathe. */
+.setting-group + .setting-group {
+	margin-top: 14px;
+}
+
 .settings-disclosure {
 	border-top: 1px solid var(--bloom-border, rgba(255, 255, 255, 0.08));
 }
@@ -695,13 +728,20 @@ body {
 .settings-disclosure > summary:focus-visible { background: var(--bloom-border, rgba(255, 255, 255, 0.06)); }
 .settings-disclosure > summary span { margin-left: auto; color: var(--text-muted); font-size: 11px; font-weight: 400; }
 .settings-disclosure > summary::after { content: ""; width: 6px; height: 6px; border-right: 1.5px solid var(--text-muted); border-bottom: 1.5px solid var(--text-muted); transform: rotate(45deg); transition: transform 0.15s ease; }
-.settings-disclosure[open] > summary::after { transform: rotate(180deg); }
+/* Closed, a chevron pointing down; open, the same chevron pointing up. */
+.settings-disclosure[open] > summary::after { transform: rotate(-135deg); }
 .settings-disclosure[open] > summary { border-bottom: 1px solid var(--bloom-border, rgba(255, 255, 255, 0.08)); }
 
 .setting-item {
 	display: flex;
 	align-items: center;
 	padding: 10px 14px;
+}
+
+/* Keep a dropdown clear of the text beside it. */
+.setting-item > .settings-select {
+	flex-shrink: 0;
+	margin-left: 16px;
 }
 
 .setting-divider {
@@ -1357,7 +1397,8 @@ input:checked + .slider:before {
 	text-transform: uppercase;
 	letter-spacing: 0.5px;
 	color: var(--bloom-text-muted, rgba(255, 255, 255, 0.25));
-	width: 40px;
+	/* Wide enough for "Izquierda", so both sides line up. */
+	min-width: 72px;
 	flex-shrink: 0;
 }
 
@@ -1502,4 +1543,532 @@ input:checked + .slider:before {
 	font-size: 11px;
 	padding: 10px 16px;
 	color: #df7f72;
+}
+
+/* A keyboard shortcut shown as keys (Settings > Game mode); click to
+   record another one. */
+.settings-hotkey {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-shrink: 0;
+	margin-left: 16px;
+}
+
+.settings-keys {
+	display: flex;
+	gap: 4px;
+	padding: 3px;
+	border-radius: 8px;
+	border: 1px solid transparent;
+	background: transparent;
+	cursor: pointer;
+	transition:
+		border-color 0.15s,
+		background 0.15s;
+}
+
+.settings-keys:hover {
+	background: var(--bloom-group-bg, rgba(255, 255, 255, 0.06));
+}
+
+.settings-keys.recording {
+	border-color: rgba(10, 132, 255, 0.8);
+	background: rgba(10, 132, 255, 0.12);
+}
+
+.settings-hotkey-reset {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 24px;
+	height: 24px;
+	border: none;
+	border-radius: 6px;
+	background: transparent;
+	color: var(--bloom-text-muted, rgba(255, 255, 255, 0.5));
+	cursor: pointer;
+}
+
+.settings-hotkey-reset:hover {
+	background: var(--bloom-group-bg, rgba(255, 255, 255, 0.08));
+	color: var(--bloom-text, white);
+}
+
+.settings-keys kbd {
+	font-family: inherit;
+	font-size: 11px;
+	font-weight: 600;
+	min-width: 22px;
+	padding: 3px 7px;
+	text-align: center;
+	border-radius: 6px;
+	color: var(--bloom-text, white);
+	background: var(--bloom-group-bg, rgba(255, 255, 255, 0.1));
+	border: 1px solid var(--bloom-border, rgba(255, 255, 255, 0.08));
+	box-shadow: 0 1px 0 var(--bloom-border, rgba(255, 255, 255, 0.08));
+}
+
+/* Settings > Game mode: "(experimental)" beside the group's name, rows that
+   wait greyed out while the main switch is off, and the list of games. */
+.settings-page-tag {
+	margin-left: 10px;
+	font-size: 15px;
+	font-weight: 500;
+	letter-spacing: 0;
+	color: var(--text-muted);
+	vertical-align: middle;
+}
+
+.game-main-switch {
+	display: flex;
+	align-items: center;
+	margin: 0 2px 16px;
+}
+
+.game-list-icon {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 18px;
+	height: 18px;
+	flex-shrink: 0;
+	object-fit: contain;
+	color: var(--bloom-text-muted, rgba(255, 255, 255, 0.6));
+}
+
+.setting-group-disabled {
+	opacity: 0.4;
+	pointer-events: none;
+	filter: grayscale(1);
+	transition: opacity 0.2s;
+}
+
+.game-list {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	width: 100%;
+	padding-left: 40px;
+	box-sizing: border-box;
+}
+
+.game-picker {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.game-picker-apps {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+/* Settings > About: the credit to Bloom, the project Alice is based on. */
+.about-based-on {
+	margin-top: 4px;
+	opacity: 0.85;
+}
+
+.about-license {
+	margin-left: 6px;
+	padding: 1px 6px;
+	border-radius: 999px;
+	font-size: 10px;
+	border: 1px solid var(--bloom-border, rgba(255, 255, 255, 0.15));
+}
+
+/* ── Alice: monochrome Settings ──────────────────────────────────────────
+   Near-black and white like Alice's logo (inverted in the light theme):
+   rows divided by thin lines instead of boxes, large geometric headings,
+   white switches, outlined pills, and Alice herself at the top of the
+   sidebar. Declared last so it overrides the older rules above. */
+.settings-container {
+	--a-bg: #070708;
+	--a-fg: #f4f4f5;
+	--a-muted: #8b8b93;
+	--a-faint: #6b6b73;
+	--a-line: #17171a;
+	--a-line-strong: #2a2a2f;
+	--a-active: #141416;
+	--a-hover: #0f0f11;
+	--group-bg: transparent;
+	--text-color: var(--a-fg);
+	--text-muted: var(--a-muted);
+	--bloom-border: var(--a-line);
+	background: var(--a-bg);
+	backdrop-filter: none;
+	-webkit-backdrop-filter: none;
+	color: var(--a-fg);
+	font-family: Inter, "Segoe UI", system-ui, sans-serif;
+}
+
+.light-mode .settings-container {
+	--a-bg: #fafafa;
+	--a-fg: #0b0b0c;
+	--a-muted: #6b6b73;
+	--a-faint: #8b8b93;
+	--a-line: #e7e7ea;
+	--a-line-strong: #d4d4d8;
+	--a-active: #efeff1;
+	--a-hover: #f4f4f5;
+}
+
+/* Title bar: the logo and name on the left, quit and close on the right. */
+.settings-container .title-bar {
+	padding: 12px 14px 12px 20px;
+	border-bottom: 1px solid var(--a-line);
+}
+
+.title-brand {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	color: var(--a-fg);
+}
+
+.alice-logo {
+	color: var(--a-fg);
+	flex-shrink: 0;
+}
+
+.alice-logo-flower {
+	fill: var(--a-bg);
+}
+
+.settings-container .title-text {
+	font-family: "Space Grotesk", Inter, sans-serif;
+	font-size: 14px;
+	font-weight: 600;
+	letter-spacing: 0.2px;
+	text-transform: none;
+	color: var(--a-fg);
+}
+
+.title-actions {
+	display: flex;
+	gap: 8px;
+	-webkit-app-region: no-drag;
+}
+
+.title-btn {
+	width: 28px;
+	height: 28px;
+	border-radius: 50%;
+	border: 1px solid var(--a-line-strong);
+	background: transparent;
+	color: var(--a-muted);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	cursor: pointer;
+	transition:
+		color 0.15s,
+		border-color 0.15s,
+		background 0.15s;
+}
+
+.title-btn:hover {
+	color: var(--a-fg);
+	border-color: var(--a-muted);
+}
+
+.title-btn--quit:hover {
+	color: #ff453a;
+	border-color: rgba(255, 69, 58, 0.5);
+	background: rgba(255, 69, 58, 0.08);
+}
+
+/* Sidebar: Alice's card, then the sections marked by a dot. */
+.settings-container .settings-sidebar {
+	width: 210px;
+	background: transparent;
+	border-right: 1px solid var(--a-line);
+	padding: 18px 12px;
+	gap: 2px;
+}
+
+.alice-host {
+	border: 1px solid var(--a-line-strong);
+	border-radius: 14px;
+	padding: 14px 10px 12px;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 10px;
+	margin-bottom: 14px;
+}
+
+.alice-face {
+	position: relative;
+	width: 112px;
+	height: 38px;
+	padding: 0;
+	border: 0;
+	border-radius: 0 0 19px 19px;
+	background: #000000;
+	box-shadow: inset 0 -1px 0 #2a2a2f;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	color: #ffffff;
+	cursor: pointer;
+}
+
+.alice-face-slot {
+	display: flex;
+}
+
+.alice-face:focus-visible {
+	outline: 2px solid var(--a-fg);
+	outline-offset: 2px;
+}
+
+.alice-face--asleep .alice-face-svg {
+	animation: alice-breathe 3.2s ease-in-out infinite;
+}
+
+@keyframes alice-breathe {
+	0%,
+	100% {
+		transform: translateY(0);
+	}
+	50% {
+		transform: translateY(1.5px);
+	}
+}
+
+.alice-zz {
+	position: absolute;
+	right: -14px;
+	top: -6px;
+	font-family: "Space Grotesk", Inter, sans-serif;
+	font-weight: 600;
+	font-size: 13px;
+	color: var(--a-muted);
+	animation: alice-zz 2.4s ease-in-out infinite;
+}
+
+.alice-zz small {
+	font-size: 10px;
+}
+
+@keyframes alice-zz {
+	0%,
+	100% {
+		transform: translateY(0);
+		opacity: 0.6;
+	}
+	50% {
+		transform: translateY(-3px);
+		opacity: 1;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.alice-face--asleep .alice-face-svg,
+	.alice-zz {
+		animation: none !important;
+	}
+}
+
+.alice-greeting {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 2px;
+	text-align: center;
+}
+
+.alice-greeting strong {
+	font-family: "Space Grotesk", Inter, sans-serif;
+	font-size: 15px;
+	font-weight: 600;
+	color: var(--a-fg);
+}
+
+.alice-greeting span {
+	font-size: 12.5px;
+	color: var(--a-muted);
+}
+
+.settings-container .sidebar-tab {
+	gap: 10px;
+	padding: 9px 12px;
+	border-radius: 8px;
+	color: var(--a-muted);
+	font-size: 13px;
+	font-weight: 500;
+	opacity: 1;
+}
+
+.settings-container .sidebar-tab:hover {
+	background: var(--a-hover);
+	color: var(--a-fg);
+}
+
+.settings-container .sidebar-tab.active {
+	background: var(--a-active);
+	color: var(--a-fg);
+	font-weight: 600;
+}
+
+.sidebar-tab-dot {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	flex-shrink: 0;
+}
+
+.sidebar-tab.active .sidebar-tab-dot {
+	background: var(--a-fg);
+}
+
+.settings-container .sidebar-tab--last {
+	margin-top: auto;
+}
+
+/* Page heading. */
+.settings-container .settings-page-heading {
+	margin: 18px 2px 26px;
+}
+
+.settings-container .settings-page-heading h1 {
+	font-family: "Space Grotesk", Inter, sans-serif;
+	font-weight: 600;
+	font-size: 44px;
+	letter-spacing: -1.4px;
+	line-height: 1;
+	color: var(--a-fg);
+}
+
+.settings-container .settings-page-heading p {
+	margin-top: 10px;
+	font-size: 14px;
+	color: var(--a-muted);
+}
+
+.settings-container .settings-page-tag {
+	color: var(--a-faint);
+}
+
+/* Groups: a spaced label, then rows divided by lines. */
+.settings-container .setting-group-label {
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: 1.6px;
+	color: var(--a-faint);
+	margin: 28px 0 6px;
+}
+
+.settings-container .setting-group {
+	background: transparent;
+	border: none;
+	border-radius: 0;
+	border-top: 1px solid var(--a-line);
+}
+
+.settings-container .setting-group + .setting-group {
+	margin-top: 22px;
+}
+
+.settings-container .setting-item {
+	padding: 14px 0;
+}
+
+.settings-container .setting-icon-bg {
+	display: none;
+}
+
+.settings-container .setting-divider {
+	margin-left: 0;
+	background: var(--a-line);
+}
+
+.settings-container .setting-label {
+	font-size: 14.5px;
+	font-weight: 500;
+	color: var(--a-fg);
+}
+
+.settings-container .setting-desc {
+	font-size: 12.5px;
+	color: var(--a-muted);
+}
+
+.settings-container .setting-item.action:hover {
+	background: var(--a-hover);
+}
+
+.settings-container .settings-disclosure > summary {
+	padding: 12px 0;
+}
+
+/* Switches: white when on (black in the light theme), outlined when off. */
+.settings-container .slider {
+	background: transparent;
+	border: 1px solid var(--a-line-strong);
+}
+
+.settings-container .slider:before {
+	height: 16px;
+	width: 16px;
+	left: 3px;
+	bottom: 3px;
+	background: var(--a-faint);
+	box-shadow: none;
+}
+
+.settings-container input:checked + .slider {
+	background: var(--a-fg);
+	border-color: var(--a-fg);
+}
+
+.settings-container input:checked + .slider:before {
+	background: var(--a-bg);
+}
+
+/* Dropdowns: outlined pills. */
+.settings-container .settings-select {
+	background: transparent;
+	border: 1px solid var(--a-line-strong);
+	border-radius: 999px;
+	padding: 6px 14px;
+	font-size: 12.5px;
+	color: var(--a-fg);
+}
+
+.settings-container .settings-select:hover {
+	background: var(--a-hover);
+	border-color: var(--a-muted);
+}
+
+.settings-container .settings-select option {
+	background: var(--a-bg);
+	color: var(--a-fg);
+}
+
+/* Sliders: a thin line and a round knob. */
+.settings-container .settings-slider {
+	height: 2px;
+	background: var(--a-line-strong);
+}
+
+.settings-container .settings-slider::-webkit-slider-thumb {
+	width: 14px;
+	height: 14px;
+	background: var(--a-fg);
+	box-shadow: none;
+}
+
+/* The preview card. */
+.settings-container .feature-preview {
+	background: transparent;
+	border-color: var(--a-line-strong);
+}
+
+/* The dock preview as a shelf, like the real one. */
+.settings-preview-dock.dock {
+	border-radius: 16px 16px 0 0;
 }

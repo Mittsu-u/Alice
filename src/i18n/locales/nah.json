@@ -1,0 +1,85 @@
+{
+	"common": {
+		"remove": "Xicquixti",
+		"left": "Opochcopa",
+		"right": "Mayauhcopa"
+	},
+	"settings": {
+		"general": {
+			"language": "Tlahtolli"
+		}
+	},
+	"dock": {
+		"addApp": {
+			"searchPlaceholder": "Xictemo..."
+		},
+		"tooltip": {
+			"start": "Pehualiztli"
+		}
+	},
+	"weather": {
+		"conditions": {
+			"clear": "Chipahuac",
+			"rain": "Quiahuitl",
+			"snow": "Cepayahuitl",
+			"fog": "Ayahuitl",
+			"thunderstorm": "Tlatlatzini",
+			"overcast": "Mixtli"
+		}
+	},
+	"ui": {
+		"calendar": {
+			"month": "Metztli",
+			"year": "Xihuitl",
+			"today": "Axcan",
+			"previousMonth": "Metztli tlen opanoc",
+			"nextMonth": "Metztli tlen huallauh"
+		},
+		"bluetoothPanel": {
+			"no": "Amo"
+		},
+		"onboarding": {
+			"welcomeToBloom": "Ximopanolti Alice-pan.",
+			"dark": "Tliltic",
+			"light": "Iztac"
+		},
+		"dock": {
+			"open": "Xictlapo",
+			"close": "Xictzacua"
+		},
+		"dockExtras": {
+			"documents": "Amatl",
+			"pictures": "Tlacuilolli",
+			"music": "Cuicatl"
+		},
+		"generalTab": {
+			"welcomeToBloom": "Ximopanolti Alice-pan"
+		},
+		"connectedDevices": {
+			"other": "Occequin"
+		},
+		"app": {
+			"openMusic": "Xictlapo cuicatl"
+		}
+	},
+	"preview": {
+		"panels": {
+			"calendar": "Tonalpohualli"
+		},
+		"themes": {
+			"dark": "tliltic",
+			"light": "iztac"
+		}
+	},
+	"integrations": {
+		"calendars": "Tonalpohualli"
+	},
+	"notch": {
+		"calendar": {
+			"start": "Xipehua",
+			"pause": "Ximocehui",
+			"resume": "Occeppa",
+			"timesUp": "Ye otlan"
+		}
+	}
+}

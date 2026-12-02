@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import { createPortal } from "react-dom";
 import {
 	DndContext,
 	DragOverlay,
@@ -380,14 +381,23 @@ export function StatusWidgetConfig({ value, onChange }: StatusWidgetConfigProps)
 				)}
 			</div>
 
-			<DragOverlay>
-				{activeDef ? (
-					<div className="widget-pill widget-pill--dragging">
-						<activeDef.icon size={12} strokeWidth={2} style={{ color: activeDef.color }} />
-						<span>{t(activeDef.labelKey)}</span>
-					</div>
-				) : null}
-			</DragOverlay>
+			{/* On the page itself: inside the settings pane, which is zoomed to
+			    the interface scale, the dragged chip landed off the cursor. The
+			    chip keeps that scale with its own zoom. */}
+			{createPortal(
+				<DragOverlay>
+					{activeDef ? (
+						<div
+							className="widget-pill widget-pill--dragging"
+							style={{ zoom: parseFloat(localStorage.getItem("bloom-scale") || "1") || 1 }}
+						>
+							<activeDef.icon size={12} strokeWidth={2} style={{ color: activeDef.color }} />
+							<span>{t(activeDef.labelKey)}</span>
+						</div>
+					) : null}
+				</DragOverlay>,
+				document.body
+			)}
 		</DndContext>
 	);
 }

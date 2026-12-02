@@ -1,186 +1,64 @@
 <div align="center">
 
-<img 
-  src="https://github.com/user-attachments/assets/962887ec-636b-4e0f-90eb-0862c0feefca" 
-  width="72"
-/>
+# Alice
 
-# Bloom
+**Un notch y un dock para Windows, con personalidad.**
 
-<br/>
-
-<!-- HERO SHOWCASE — full-width cinematic shot or video -->
-<!-- ![Hero](your-hero-url) -->
-<img width="1920" height="1080" alt="Bloom Hero" src="https://github.com/user-attachments/assets/22041f25-a69e-457d-80d9-7dfbfbed2d29" />
-
-<video width="1920" height="1080" src="https://github.com/user-attachments/assets/fa7f949b-d9c3-4a92-b00d-e1132c0f3ff1">
+*A notch and dock for Windows, with personality.*
 
 </div>
 
 ---
 
-Bloom makes your Windows desktop feel alive.
+Alice reemplaza la barra de tareas de Windows con un dock y agrega un notch
+en la parte de arriba de la pantalla para la música, los controles rápidos,
+el calendario, el temporizador y más.
 
-Every transition is a physics simulation.
-Every element responds to touch.
-Every pixel is in motion.
+## Qué tiene
 
-Your desktop has been asleep for years.
-This wakes it up.
+- **Notch:** reloj y widgets de estado, reproductor con volumen por app,
+  calendario y temporizador, centro de control (Wi-Fi, Bluetooth, volumen,
+  brillo), bandeja para pasar archivos al celular con un código QR y modo
+  punto para esconderlo en una esquina.
+- **Dock:** apps ancladas y abiertas, vistas previas de ventanas, iconos
+  ocultos, mezclador de volumen por app y botón de mostrar escritorio.
+- **Modo juego** *(experimental)*: el notch a la mano en juegos a pantalla
+  completa, con atajo configurable, activación automática por juego, aviso
+  animado y ahorro de recursos.
+- **Apariencia:** tema oscuro, claro, color propio o según el fondo de
+  pantalla, con opacidad independiente para el notch y el dock.
 
----
+## Instalación
 
-## The Island
+Descarga el instalador `Alice_x.y.z_x64-setup.exe` de la página de
+[Releases](https://github.com/Mittsu-u/alice/releases) y ejecútalo.
 
-<!-- SHOWCASE: GIF or short clip — Island expanding, cycling through modes (3-5s) -->
-<!-- ![Island Demo](your-island-gif-url) -->
+Las actualizaciones no son automáticas: cada versión nueva se descarga desde
+esa página.
 
-<p align="center">
-  <img width="430" height="70" alt="Bloom Island" src="https://github.com/user-attachments/assets/0d723558-9df4-4214-b20e-4a1f97eb1f22" />
-</p>
+Si usabas **Bloom**, la primera vez que abras Alice se copian tu
+configuración, tus apps ancladas y tus datos.
 
-A notch at the top of your screen that adapts to what you're doing.
+## Compilar
 
-Scroll or swipe to switch modes.
-Watch it transform.
+Necesitas [Bun](https://bun.sh) y [Rust](https://rustup.rs).
 
-**Music** — album art, track info, playback controls. A visualizer that reacts to five frequency bands with spring physics. It moves when the music plays.
-
-<!-- SHOWCASE: GIF — music mode reacting to a song -->
-<!-- ![Music Visualizer](your-music-gif-url) -->
-
-**Command Center** — WiFi, Bluetooth, Do Not Disturb, volume, brightness. Everything you usually dig through settings for.
-
-<!-- SHOWCASE: GIF — command center toggling controls -->
-<!-- ![Command Center](your-command-center-gif-url) -->
-
-**Status** — Battery, weather. Your desktop, summarized.
-
-**Calendar** — A month view with a Pomodoro timer. Focus without switching apps.
-
-Each transition is spring-loaded.
-Width, height, border-radius, position — all animate independently.
-It feels mechanical. In a good way.
-
----
-
-## The Dock
-
-<!-- SHOWCASE: GIF — dock appearing on hover, drag-reorder, window previews -->
-<!-- ![Dock Demo](your-dock-gif-url) -->
-
-<p align="center">
-  <img width="576" height="102" alt="Bloom Dock" src="https://github.com/user-attachments/assets/96229f0e-1246-4baf-b8ad-3e8f77142a12" />
-</p>
-
-A taskbar that actually moves.
-
-Bloom replaces your native Windows taskbar.
-It sits at the bottom of your screen, always there when you need it.
-
-Drag to reorder.
-Hover for window previews.
-Right-click for context menus.
-
-It's not an overlay.
-It _is_ your taskbar.
-
-<!-- SHOWCASE: GIF — dock hover previews in action -->
-<!-- ![Window Previews](your-preview-gif-url) -->
-
----
-
-## Under the Hood
-
-<!-- SHOWCASE: Optional — architecture diagram or visual of the 5-window system -->
-<!-- ![Architecture](your-arch-url) -->
-
-A Rust backend that speaks directly to the Windows shell.
-
-Global hooks intercepting keys before Windows sees them.
-WASAPI capturing system audio in real-time.
-COM controlling your media sessions.
-WMI monitoring your hardware.
-
-The whole thing sleeps when you don't need it.
-The audio visualizer pauses when nothing's playing.
-The cursor monitor hides when the dock is gone.
-Thumbnails only refresh on focus.
-
-It's fast because it has to be.
-
----
-
-<!-- SHOWCASE: Full-width cinematic video or GIF montage -->
-<!-- ![Bloom Montage](your-montage-url) -->
-
----
-
-## 🛡️ Microsoft Defender
-
-Some users may see a Microsoft Defender warning when installing Bloom.
-
-The executable was submitted directly to Microsoft for analysis. Microsoft reviewed the file and confirmed that it **does not meet their criteria for malware or potentially unwanted applications**, and **the detection has been removed**.
-
-<p align="center">
-  <img width="800" alt="Microsoft Security Intelligence" src="https://github.com/user-attachments/assets/67ddddde-9c68-4338-a0f2-c5645e416514" />
-</p>
-
-<details>
-<summary>Still seeing the detection?</summary>
-
-Your system may still have the previous Defender signature cached. Microsoft recommends updating your Defender security intelligence.
-
-Open **Command Prompt as Administrator** and run:
-
-```cmd
-cd "C:\Program Files\Windows Defender"
-MpCmdRun.exe -removedefinitions -dynamicsignatures
-MpCmdRun.exe -SignatureUpdate
 ```
-
-</details>
-
-## Get It Running
-
-**Download** the latest build from [Releases](https://github.com/SehajveerSingh2005/bloom/releases/latest).
-
-Or build from source:
-
-```bash
-git clone https://github.com/SehajveerSingh2005/bloom.git
-cd bloom
 bun install
-bun run tauri dev
+bun run tauri build
 ```
 
-You'll need [Rust](https://rustup.rs/) and [Bun](https://bun.sh/). That's it.
+## Créditos y licencia
 
----
+Alice es una versión modificada de **[Bloom](https://github.com/little-systems/bloom)**,
+creado por **sehaz** ([SehajveerSingh2005](https://github.com/SehajveerSingh2005))
+y little-systems. Gran parte de su diseño, animaciones y código vienen de
+Bloom; gracias por hacerlo libre.
 
-## Contributing
+Como Bloom, Alice se distribuye bajo la licencia
+**[GNU GPL-3.0](LICENSE)**: puedes usarla, estudiarla, modificarla y
+compartirla, siempre que tu versión también sea GPL-3.0 y con su código
+disponible.
 
-Bloom is open source.
-Found a bug? Open an issue.
-Have an idea? Open a feature request first — we'll agree on the approach before you write code. See [CONTRIBUTING.md](CONTRIBUTING.md).
-Want to just say it's cool? A star goes a long way.
-
-## Keep it blooming
-
-Bloom runs on spring physics. I run on coffee.
-
-[Buy me a coffee ↗](https://buymeacoffee.com/sehaz)
-
-Licensed under [GPLv3](LICENSE).
-
----
-
-<div align="center">
-
-**Your desktop is waiting.**
-
-</div>
-
-## Translations
-
-Help bring Bloom to your language—no coding needed. See [the translation guide](TRANSLATING.md). Partial translations are welcome; untranslated messages use English.
+Copyright © 2026 Mittsu-u (Alice).
+Copyright © 2026 Sehajveer Singh y colaboradores de Bloom.

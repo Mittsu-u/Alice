@@ -37,6 +37,8 @@ interface CompactMediaPlayerProps {
 	onVolumeExpandedChange: (expanded: boolean) => void;
 	onTogglePlayPause: () => void;
 	onVolumeChange: (vol: number) => void;
+	/** The wheel over the volume bar. */
+	onVolumeWheel?: (e: React.WheelEvent) => void;
 	prevFront: ReturnType<typeof useAnimation>;
 	prevBack: ReturnType<typeof useAnimation>;
 	nextFront: ReturnType<typeof useAnimation>;
@@ -44,6 +46,8 @@ interface CompactMediaPlayerProps {
 	onAnimatePrev: () => void;
 	onAnimateNext: () => void;
 	onLayoutChange: (layout: "classic" | "compact") => void;
+	/** Opens the audio output picker; Sound settings when not given. */
+	onAudioOutputClick?: () => void;
 }
 
 const MARQUEE_SPEED = 30;
@@ -102,9 +106,12 @@ function formatTime(ms: number): string {
 	return `${minutes}:${seconds.toString().padStart(2, "0")}`;
 }
 
+// Whole seconds on both sides, so the two times tick at the same moment and
+// always add up to the song's length (a length like 2:51.4 used to make the
+// remaining time change 0.4 s after the elapsed one).
 function formatRemaining(elapsed: number, duration: number): string {
-	const remaining = Math.max(0, duration - elapsed);
-	const totalSeconds = Math.floor(remaining / 1000);
+	const elapsedSeconds = Math.floor(Math.max(0, elapsed) / 1000);
+	const totalSeconds = Math.max(0, Math.floor(duration / 1000) - elapsedSeconds);
 	const minutes = Math.floor(totalSeconds / 60);
 	const seconds = totalSeconds % 60;
 	return `-${minutes}:${seconds.toString().padStart(2, "0")}`;
@@ -120,13 +127,15 @@ export function CompactMediaPlayer({
 	onVolumeExpandedChange,
 	onTogglePlayPause,
 	onVolumeChange,
+	onVolumeWheel,
 	prevFront,
 	prevBack,
 	nextFront,
 	nextBack,
 	onAnimatePrev,
 	onAnimateNext,
-	onLayoutChange
+	onLayoutChange,
+	onAudioOutputClick
 }: CompactMediaPlayerProps) {
 	useTranslation();
 	const seekRef = useRef<HTMLInputElement>(null);
@@ -269,12 +278,13 @@ export function CompactMediaPlayer({
 					className="cmp-btn cmp-btn-side"
 					onClick={(e) => {
 						e.stopPropagation();
-						onVolumeExpandedChange(!volumeExpanded);
+						if (onAudioOutputClick) onAudioOutputClick();
+						else invoke("open_sound_settings").catch(() => {});
 					}}
 					whileTap={{ scale: 0.9 }}
-					title={t("notch.music.volume")}
+					title={t("notch.music.audioOutput")}
 				>
-					<SpeakerIcon size={22} muted={volume === 0} />
+					<HeadphonesIcon size={22} />
 				</motion.button>
 
 				<div className="cmp-main-controls">
@@ -341,12 +351,14 @@ export function CompactMediaPlayer({
 					className="cmp-btn cmp-btn-side"
 					onClick={(e) => {
 						e.stopPropagation();
-						invoke("open_sound_settings").catch(() => {});
+						onVolumeExpandedChange(!volumeExpanded);
 					}}
+					// With the bar open, the wheel over this button moves it too.
+					onWheel={volumeExpanded ? onVolumeWheel : undefined}
 					whileTap={{ scale: 0.9 }}
-					title={t("notch.music.audioOutput")}
+					title={t("notch.music.volume")}
 				>
-					<HeadphonesIcon size={22} />
+					<SpeakerIcon size={22} muted={volume === 0} />
 				</motion.button>
 			</div>
 
@@ -360,7 +372,7 @@ export function CompactMediaPlayer({
 						exit={{ height: 0, opacity: 0 }}
 						transition={{ type: "spring", stiffness: 500, damping: 30 }}
 					>
-						<div className="cmp-volume-row">
+						<div className="cmp-volume-row" onWheel={onVolumeWheel}>
 							<VolumeLowIcon size={12} style={{ opacity: 0.5, flexShrink: 0 }} />
 							<div className="cmp-volume-track">
 								<div className="cmp-volume-fill" style={{ width: `${volume * 100}%` }} />

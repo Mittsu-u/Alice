@@ -46,6 +46,7 @@ This route is useful for larger batches if you are comfortable editing JSON. **C
 | Brazilian Portuguese | [`pt-BR.json`](src/i18n/locales/pt-BR.json) |
 | European Portuguese | [`pt-PT.json`](src/i18n/locales/pt-PT.json) |
 | Russian | [`ru.json`](src/i18n/locales/ru.json) |
+| Nahuatl | [`nah.json`](src/i18n/locales/nah.json) |
 
 If your language is missing, open a translation issue first. A maintainer can create and register its file so you only need to translate text.
 

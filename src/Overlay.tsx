@@ -19,8 +19,11 @@ import { t, initI18n, resolveLanguage, setLocale, useTranslation } from "./i18n"
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { MixerIcon, SpeakerIcon } from "./icons";
 import "./Overlay.css";
+import { AliceFace } from "./components/AliceFace";
+import { ALICE_ARRIVE, announceHud } from "./aliceWhereabouts";
 import { EdgeSurface } from "./components/EdgeSurface";
 import { initTheme } from "./theme";
+import { DEFAULT_OVERLAY_TRANSPARENCY, transparencyAlpha } from "./transparency";
 import { Onboarding } from "./components/Onboarding";
 import { createRegionSender, measureElements, type RegionRect } from "./windowRegion";
 
@@ -190,6 +193,20 @@ const HUD_CARD_HEIGHT = 196;
 // immediately instead of growing out of the empty-state width.
 let lastKnownSessions: AudioSession[] = [];
 
+/** The wheel over a HUD: one step per notch of the wheel (a touchpad's
+ *  small deltas add up first). Up raises, down lowers. */
+function useWheelStep(onStep: (direction: 1 | -1) => void) {
+	const accum = useRef(0);
+	return (e: React.WheelEvent) => {
+		e.stopPropagation();
+		accum.current += e.deltaY;
+		if (Math.abs(accum.current) < 40 && Math.abs(e.deltaY) < 40) return;
+		const direction = accum.current < 0 ? 1 : -1;
+		accum.current = 0;
+		onStep(direction);
+	};
+}
+
 function VolumeNotch({
 	volume,
 	isMuted,
@@ -207,6 +224,9 @@ function VolumeNotch({
 	const percentage = Math.round(volume * 100);
 	const barRef = useRef<HTMLDivElement>(null);
 	const shellRef = useRef<HTMLDivElement>(null);
+	const handleWheel = useWheelStep((direction) =>
+		onVolumeChange(Math.max(0, Math.min(1, Math.round((volume + direction * 0.02) * 100) / 100)))
+	);
 	const draggingRef = useRef<number | null>(null);
 
 	const [sessions, setSessions] = useState<AudioSession[]>(lastKnownSessions);
@@ -420,11 +440,15 @@ function VolumeNotch({
 			>
 				<motion.div
 					className="volume-notch-content-group"
+					onWheel={handleWheel}
 					initial={{ opacity: 0, x: -10 }}
 					animate={{ opacity: 1, x: 0 }}
 					exit={{ opacity: 0, x: -5, transition: { duration: 0.15 } }}
 					transition={{ delay: 0.05, duration: 0.2, ease: "easeOut" }}
 				>
+					<motion.span className="hud-alice" initial={ALICE_ARRIVE.initial} animate={ALICE_ARRIVE.animate}>
+						<AliceFace width={30} expression={isMuted ? "asleep" : "normal"} />
+					</motion.span>
 					<div
 						ref={barRef}
 						className="volume-notch-bar"
@@ -535,6 +559,9 @@ function BrightnessNotch({
 	onBrightnessChange: (val: number) => void;
 }) {
 	const barRef = useRef<HTMLDivElement>(null);
+	const handleWheel = useWheelStep((direction) =>
+		onBrightnessChange(Math.max(0, Math.min(100, Math.round(brightness) + direction * 5)))
+	);
 
 	const handleBarInteraction = (e: React.MouseEvent | React.TouchEvent) => {
 		if (!barRef.current) return;
@@ -576,11 +603,15 @@ function BrightnessNotch({
 				<EdgeSurface edge="right" />
 				<motion.div
 					className="brightness-notch-content-group"
+					onWheel={handleWheel}
 					initial={{ opacity: 0, x: 10 }}
 					animate={{ opacity: 1, x: 0 }}
 					exit={{ opacity: 0, x: 5, transition: { duration: 0.15 } }}
 					transition={{ delay: 0.05, duration: 0.2, ease: "easeOut" }}
 				>
+					<motion.span className="hud-alice" initial={ALICE_ARRIVE.initial} animate={ALICE_ARRIVE.animate}>
+						<AliceFace width={30} expression={brightness >= 100 ? "squint" : "normal"} />
+					</motion.span>
 					<div
 						ref={barRef}
 						className="brightness-notch-bar"
@@ -637,6 +668,11 @@ function OverlayApp() {
 	const [brightnessEdgeEnabled, setBrightnessEdgeEnabled] = useState(
 		() => localStorage.getItem("bloom-brightness-edge-enabled") !== "false"
 	);
+	// Opacity of both bars (Settings > Overlays), stored as transparency.
+	const [overlayTransparency, setOverlayTransparency] = useState(() => {
+		const n = parseInt(localStorage.getItem("bloom-overlay-transparency") ?? "");
+		return Number.isFinite(n) ? n : DEFAULT_OVERLAY_TRANSPARENCY;
+	});
 
 	// Shared state
 	const [scale, setScale] = useState(() =>
@@ -872,11 +908,24 @@ function OverlayApp() {
 		"bloom-brightness-overlay-enabled": setBrightnessOverlayEnabled,
 		"bloom-brightness-edge-enabled": setBrightnessEdgeEnabled,
 		"bloom-scale": setScale,
+		"bloom-overlay-transparency": {
+			set: (value) => {
+				const n = parseInt(String(value));
+				setOverlayTransparency(Number.isFinite(n) ? n : DEFAULT_OVERLAY_TRANSPARENCY);
+			},
+			defaultValue: String(DEFAULT_OVERLAY_TRANSPARENCY)
+		},
 		"bloom-language": {
 			set: (value) => setLocale(resolveLanguage(String(value))),
 			defaultValue: "system"
 		}
 	});
+
+	// Only one Alice: while a bar is out she rides along with it, and the
+	// notch (or Settings) lets her go until it closes.
+	useEffect(() => {
+		announceHud(mode === "volume" ? "volume" : mode === "brightness" ? "brightness" : null);
+	}, [mode]);
 
 	// Side effects: reset overlay mode to idle when overlay is disabled
 	useEffect(() => {
@@ -1032,7 +1081,11 @@ function OverlayApp() {
 	});
 
 	return (
-		<div className="overlay-container">
+		<div
+			className="overlay-container"
+			data-overlay-alpha="custom"
+			style={{ "--overlay-alpha": transparencyAlpha(overlayTransparency) } as React.CSSProperties}
+		>
 			{mode === "onboarding" && (
 				<Onboarding scale={scale} onClose={finishOnboarding} onRegionChange={sendOverlayRegion} />
 			)}
@@ -1046,7 +1099,7 @@ function OverlayApp() {
 						transition={{ duration: 0.3 }}
 					>
 						<motion.img
-							src="/bloom.png"
+							src="/alice.png"
 							className="splash-logo"
 							draggable={false}
 							initial={{ scale: 0, opacity: 0, rotate: 0 }}
@@ -1076,7 +1129,7 @@ function OverlayApp() {
 						exit={{ opacity: 0 }}
 						transition={{ duration: 0.3 }}
 					>
-						<img src="/bloom.png" className="update-splash-logo" alt="Bloom" />
+						<img src="/alice.png" className="update-splash-logo" alt="Alice" />
 						<p className="update-splash-text">
 							{updateStatus === "checking" && t("overlay.update.checking")}
 							{updateStatus === "downloading" &&

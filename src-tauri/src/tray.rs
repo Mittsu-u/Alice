@@ -18,7 +18,7 @@ pub struct TrayApp {
     pub window_handles: Vec<isize>,
 }
 
-struct Key(HKEY);
+pub(crate) struct Key(pub(crate) HKEY);
 impl Drop for Key {
     fn drop(&mut self) {
         unsafe {
@@ -27,7 +27,7 @@ impl Drop for Key {
     }
 }
 
-unsafe fn open_key(parent: HKEY, name: &str) -> Option<Key> {
+pub(crate) unsafe fn open_key(parent: HKEY, name: &str) -> Option<Key> {
     let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let mut key = HKEY::default();
     RegOpenKeyExW(parent, PCWSTR(name.as_ptr()), Some(0), KEY_READ, &mut key)
@@ -36,7 +36,7 @@ unsafe fn open_key(parent: HKEY, name: &str) -> Option<Key> {
     Some(Key(key))
 }
 
-unsafe fn value(key: HKEY, name: &str, expected: REG_VALUE_TYPE) -> Option<Vec<u8>> {
+pub(crate) unsafe fn value(key: HKEY, name: &str, expected: REG_VALUE_TYPE) -> Option<Vec<u8>> {
     let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let mut kind = REG_VALUE_TYPE::default();
     let mut size = 0;
@@ -71,7 +71,7 @@ unsafe fn value(key: HKEY, name: &str, expected: REG_VALUE_TYPE) -> Option<Vec<u
     Some(bytes)
 }
 
-unsafe fn string(key: HKEY, name: &str) -> Option<String> {
+pub(crate) unsafe fn string(key: HKEY, name: &str) -> Option<String> {
     let bytes = value(key, name, REG_SZ)?;
     let chars: Vec<u16> = bytes
         .as_chunks::<2>()
@@ -263,6 +263,53 @@ pub fn enumerate() -> Vec<TrayApp> {
         let mut apps: Vec<_> = apps.into_values().collect();
         apps.sort_by(|a, b| a.path.cmp(&b.path));
         apps
+    }
+}
+
+/// One live notification icon, for the dock's tray overflow ("^") panel.
+/// With Bloom's dock replacing the taskbar, Windows' own tray is hidden, so
+/// the panel lists every app icon, promoted or not.
+#[derive(Clone, Serialize)]
+pub struct TrayIconEntry {
+    pub key: String,
+    pub name: String,
+    pub path: String,
+    /// Whether Windows keeps it in the overflow ("^") rather than on the bar.
+    pub hidden: bool,
+}
+
+pub fn enumerate_icons() -> Vec<TrayIconEntry> {
+    unsafe {
+        let windows = process_windows();
+        let icons: Vec<Icon> = live_icons(&windows, false)
+            .into_iter()
+            .filter(|icon| !is_explorer_hosted_icon(&icon.path))
+            .collect();
+        let mut per_path: HashMap<String, usize> = HashMap::new();
+        for icon in &icons {
+            *per_path.entry(icon.path.to_lowercase()).or_default() += 1;
+        }
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut entries: Vec<TrayIconEntry> = icons
+            .into_iter()
+            .map(|icon| {
+                let lower = icon.path.to_lowercase();
+                let mut name = crate::commands::app_display_name(&icon.path, None);
+                if per_path.get(&lower).copied().unwrap_or(0) > 1 {
+                    let n = seen.entry(lower).or_default();
+                    *n += 1;
+                    name = format!("{name} ({n})");
+                }
+                TrayIconEntry {
+                    key: icon.key,
+                    name,
+                    path: icon.path,
+                    hidden: !icon.promoted,
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        entries
     }
 }
 

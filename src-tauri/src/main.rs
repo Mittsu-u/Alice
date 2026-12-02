@@ -1,15 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent_alerts;
+mod audio_outputs;
 mod battery;
 mod bluetooth;
 mod buds;
 mod commands;
 mod diagnostics;
 mod dock_extras;
+mod game_mode;
 mod i18n;
 mod jack;
+mod migrate;
 mod onboarding;
+mod phone_share;
 mod services;
 mod settings_window;
 mod shelf;
@@ -64,11 +68,11 @@ fn main() {
             CreateEventW, CreateMutexW, OpenEventW, SetEvent, SYNCHRONIZATION_ACCESS_RIGHTS,
         };
 
-        let mutex_name: Vec<u16> = "BloomSingleInstance"
+        let mutex_name: Vec<u16> = "AliceSingleInstance"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let event_name: Vec<u16> = "BloomOpenSettings"
+        let event_name: Vec<u16> = "AliceOpenSettings"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -105,6 +109,8 @@ fn main() {
         }
     }
 
+    // Before anything creates Alice's folders: bring over Bloom's.
+    migrate::from_bloom();
     diagnostics::initialize();
     setup_brightness_worker();
     let app = tauri::Builder::default()
@@ -127,6 +133,17 @@ fn main() {
             close_settings_window,
             open_wifi_settings,
             open_sound_settings,
+            list_audio_outputs,
+            list_monitors,
+            phone_share_start,
+            phone_share_update,
+            phone_share_stop,
+            phone_share_end,
+            shelf_save_to_downloads,
+            crate::game_mode::get_game_mode,
+            crate::game_mode::set_game_mode_hotkey,
+            crate::game_mode::set_game_mode_enabled,
+            set_default_audio_output,
             open_notification_center,
             open_system_tray,
             set_ignore_cursor_events,
@@ -165,6 +182,10 @@ fn main() {
             shelf_open,
             get_active_windows,
             get_tray_apps,
+            get_tray_icons,
+            show_desktop,
+            media_source_name,
+            update_show_desktop_rect,
             show_tray_context_menu,
             activate_tray_icon,
             open_system_action,
@@ -394,6 +415,8 @@ fn main() {
             let tx = setup_system_worker(app.handle().clone());
             let _ = COMMAND_SENDER.set(tx.clone());
             services::setup_keyboard_hook(app.handle().clone());
+            game_mode::setup_hotkey(app.handle().clone());
+            game_mode::setup_auto_games(app.handle().clone());
             setup_taskbar_hook();
             setup_audio_visualization(app.handle().clone());
             setup_settings_watcher(app.handle().clone());
@@ -424,9 +447,9 @@ fn main() {
             {
                 use tauri::menu::{Menu, MenuItem};
                 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-                let quit_item = MenuItem::with_id(app, "quit", "Quit Bloom", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", "Quit Alice", true, None::<&str>)?;
                 let restart_item =
-                    MenuItem::with_id(app, "restart", "Restart Bloom", true, None::<&str>)?;
+                    MenuItem::with_id(app, "restart", "Restart Alice", true, None::<&str>)?;
                 let settings_item =
                     MenuItem::with_id(app, "settings", "Open Settings", true, None::<&str>)?;
                 let menu = Menu::with_items(app, &[&settings_item, &restart_item, &quit_item])?;
@@ -440,7 +463,7 @@ fn main() {
                 let ah = app.handle().clone();
                 TrayIconBuilder::new()
                     .icon(app.default_window_icon().unwrap().clone())
-                    .tooltip("Bloom")
+                    .tooltip("Alice")
                     .menu(&menu)
                     .on_menu_event(move |_, event| match event.id().as_ref() {
                         "quit" => {

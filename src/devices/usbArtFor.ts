@@ -21,6 +21,18 @@ export function isWiredAudio(kind: string): boolean {
 const SSD = /\b(ssd|pssd|nvme|t[579]\b|extreme portable|portable ssd|x[56]\b)/i;
 const CARD = /\b(sd|sdhc|sdxc|micro ?sd|card|reader|mmc|compactflash|cf)\b/i;
 const EARBUDS = /\b(buds?|pods|earbuds?|earphones?|in-?ear)\b/i;
+const SPEAKER =
+	/\b(speakers?|altavoz|altavoces|bocinas?|parlantes?|sound ?bar|soundlink|soundcore|monitors?|subwoofer|pebble|edifier|gigaworks|desktop audio)\b/i;
+
+/**
+ * The part of an output's name that names the device itself. Windows calls
+ * every output "Speakers (…)" / "Altavoces (…)" whatever it is, and puts the
+ * real product name in the parentheses.
+ */
+function productName(name: string): string {
+	const inner = name.match(/\(([^()]*)\)\s*$/);
+	return (inner ? inner[1] : name).replace(/^\d+\s*-\s*/, "").trim();
+}
 
 /** The drawing to show for a USB or jack device. */
 export function usbArtFor({ class: kind, name }: UsbIdentity): DeviceArtKey {
@@ -29,8 +41,12 @@ export function usbArtFor({ class: kind, name }: UsbIdentity): DeviceArtKey {
 			return "webcam";
 		case "audio-in":
 			return "microphone";
-		case "audio-out":
-			return EARBUDS.test(name) ? "earbuds-usbc" : "headphones-wired";
+		case "audio-out": {
+			const product = productName(name);
+			if (EARBUDS.test(product)) return "earbuds-usbc";
+			if (SPEAKER.test(product)) return "speaker";
+			return "headphones-wired";
+		}
 		// A four-pole plug (with a mic) is most often earphones.
 		case "jack-headset":
 			return "earbuds-jack";

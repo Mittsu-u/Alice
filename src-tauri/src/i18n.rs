@@ -15,6 +15,7 @@ fn catalog(locale: &str) -> Value {
         "es" => include_str!("../../src/i18n/locales/es.json"),
         "pt-BR" => include_str!("../../src/i18n/locales/pt-BR.json"),
         "pt-PT" => include_str!("../../src/i18n/locales/pt-PT.json"),
+        "nah" => include_str!("../../src/i18n/locales/nah.json"),
         _ => "{}",
     };
     serde_json::from_str(source).unwrap_or(Value::Null)
@@ -26,7 +27,7 @@ fn message<'a>(english: &'a Value, translated: &'a Value, key: &str) -> &'a str 
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty() && !text.contains(['{', '}']))
         .or_else(|| english.pointer(key).and_then(Value::as_str))
-        .unwrap_or("Bloom")
+        .unwrap_or("Alice")
 }
 
 #[tauri::command]
@@ -79,7 +80,7 @@ mod tests {
     fn native_catalogs_share_the_frontend_messages() {
         let english: Value =
             serde_json::from_str(include_str!("../../src/i18n/locales/en.json")).unwrap();
-        for locale in ["en", "fr", "es", "pt-BR", "pt-PT", "ru", "unknown"] {
+        for locale in ["en", "fr", "es", "pt-BR", "pt-PT", "ru", "nah", "unknown"] {
             let translated = catalog(locale);
             for key in [
                 "/dock/options/openSettings",
@@ -88,7 +89,7 @@ mod tests {
             ] {
                 let text = message(&english, &translated, key);
                 assert!(!text.is_empty());
-                assert_ne!(text, "Bloom");
+                assert_ne!(text, "Alice");
             }
         }
     }

@@ -8,8 +8,10 @@ import {
 	RefreshCw,
 	RotateCcw,
 	LogOut,
-	Compass
+	Compass,
+	PanelTop
 } from "lucide-react";
+import type { NotchPanelChoice } from "./useSettings";
 import { SettingRow } from "./SettingRow";
 
 interface GeneralTabProps {
@@ -27,6 +29,11 @@ interface GeneralTabProps {
 	resetToDefaults: () => void;
 	quitBloom: () => void;
 	openOnboarding: () => Promise<void>;
+	notchRememberPanel: boolean;
+	notchDefaultPanel: NotchPanelChoice;
+	setNotchOpeningPanel: (choice: "last" | NotchPanelChoice) => void;
+	/** Which panels are turned on (Settings > Notch); the others can't open first. */
+	panelOn: Record<NotchPanelChoice, boolean>;
 }
 
 export function GeneralTab({
@@ -43,11 +50,20 @@ export function GeneralTab({
 	restartBloom,
 	resetToDefaults,
 	quitBloom,
-	openOnboarding
+	openOnboarding,
+	notchRememberPanel,
+	notchDefaultPanel,
+	setNotchOpeningPanel,
+	panelOn
 }: GeneralTabProps) {
 	useTranslation();
 	const [setupError, setSetupError] = useState("");
 	const [openingSetup, setOpeningSetup] = useState(false);
+	const openingChoices: [NotchPanelChoice, string][] = [
+		["command-center", t("ui.generalTab.openMain")],
+		["calendar", t("ui.generalTab.openCalendar")],
+		["devices", t("ui.generalTab.openAudio")]
+	];
 	return (
 		<>
 			<div className="setting-group-label">{t("settings.groups.system")}</div>
@@ -105,6 +121,26 @@ export function GeneralTab({
 						<input type="checkbox" checked={timeFormat24h} onChange={toggleTimeFormat24h} />
 						<span className="slider"></span>
 					</label>
+				</SettingRow>
+
+				<SettingRow
+					previewId="remember-last-panel"
+					icon={PanelTop}
+					label={t("ui.generalTab.notchOpensWith")}
+					desc={t("ui.generalTab.notchOpensWithDesc")}
+				>
+					<select
+						className="settings-select"
+						value={notchRememberPanel || !panelOn[notchDefaultPanel] ? "last" : notchDefaultPanel}
+						onChange={(e) => setNotchOpeningPanel(e.target.value as "last" | NotchPanelChoice)}
+					>
+						<option value="last">{t("ui.generalTab.openLast")}</option>
+						{openingChoices.map(([panel, label]) => (
+							<option key={panel} value={panel} disabled={!panelOn[panel]}>
+								{label}
+							</option>
+						))}
+					</select>
 				</SettingRow>
 
 				<SettingRow

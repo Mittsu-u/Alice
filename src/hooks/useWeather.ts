@@ -182,19 +182,9 @@ async function resolveLocation(): Promise<ResolvedLocation> {
 		// try fallback
 	}
 
-	// 3. Fallback IP geolocation. ip-api.com's free tier is HTTP-only: the
-	// https:// endpoint answers 403 unless the request carries a paid key.
-	try {
-		const res = await fetch("http://ip-api.com/json/?fields=status,lat,lon,city,country");
-		if (res.ok) {
-			const data = await res.json();
-			if (data.lat && data.lon) {
-				return { lat: data.lat, lon: data.lon, city: data.city || undefined };
-			}
-		}
-	} catch {
-		// fall through to default
-	}
+	// 3. (Bloom also asked ip-api.com, whose free tier is plain HTTP, so the
+	// city went out unencrypted; Alice doesn't. A city set in Settings, or
+	// ipapi.co above, covers it.)
 
 	// 4. Default to Delhi
 	return { lat: DELHI_LAT, lon: DELHI_LON, city: "Delhi" };

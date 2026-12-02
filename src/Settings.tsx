@@ -5,7 +5,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { Effect } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { X, Settings, Palette, PanelTop, Monitor, Layers, Info, Megaphone, Plug } from "lucide-react";
+import { X, Megaphone, Power } from "lucide-react";
 import { IntegrationsTab } from "./settings/IntegrationsTab";
 import {
 	useSettings,
@@ -14,24 +14,28 @@ import {
 	NotchTab,
 	DockTab,
 	OverlaysTab,
+	GameTab,
 	AboutTab
 } from "./settings/index";
 import type { SettingsTab } from "./settings/index";
 import { useAnnouncement } from "./hooks/useAnnouncement";
 import { initTheme } from "./theme";
 import { FeaturePreview } from "./settings/FeaturePreview";
+import { AliceHost, AliceLogo, type AliceNudge } from "./settings/AliceHost";
 import "./Settings.css";
 
 const appWindow = getCurrentWebviewWindow();
 
-const TABS: { id: SettingsTab; icon: typeof Settings }[] = [
-	{ id: "general", icon: Settings },
-	{ id: "appearance", icon: Palette },
-	{ id: "notch", icon: PanelTop },
-	{ id: "dock", icon: Monitor },
-	{ id: "overlays", icon: Layers },
-	{ id: "integrations", icon: Plug },
-	{ id: "about", icon: Info }
+// In the sidebar's order; "Acerca de" sits apart at the bottom.
+const TABS: { id: SettingsTab }[] = [
+	{ id: "general" },
+	{ id: "appearance" },
+	{ id: "notch" },
+	{ id: "dock" },
+	{ id: "overlays" },
+	{ id: "game" },
+	{ id: "integrations" },
+	{ id: "about" }
 ];
 
 function getTAB_COPY(): Record<SettingsTab, string> {
@@ -41,6 +45,7 @@ function getTAB_COPY(): Record<SettingsTab, string> {
 		notch: t("ui.settings.chooseWhatAppearsAtTheTopOfYourScreen"),
 		dock: t("ui.settings.shapeTheTaskbarReplacementAroundYourWorkflow"),
 		overlays: t("ui.settings.keepQuickControlsVisibleOnlyWhenYouNeedThem"),
+		game: t("ui.gameTab.tabCopy"),
 		integrations: t("ui.settings.connectYourAppsAndServicesToBloom"),
 		about: t("ui.settings.versionUpdatesAndYourSettingsData")
 	};
@@ -50,6 +55,7 @@ function SettingsApp() {
 	useTranslation();
 	const [activeTab, setActiveTab] = useState<SettingsTab>("general");
 	const [previewFocus, setPreviewFocus] = useState("");
+	const [aliceNudge, setAliceNudge] = useState<AliceNudge>({ n: 0, kind: "other" });
 	const contentRef = useRef<HTMLDivElement>(null);
 	const settings = useSettings();
 	useEffect(() => {
@@ -124,31 +130,52 @@ function SettingsApp() {
 	};
 
 	return (
-		<div className="settings-container" style={{ zoom: settings.scale }} inert={isClosing}>
+		<div
+			className="settings-container"
+			// Windows rounds the window itself (8px, with its own border); the
+			// page's corner matches it at any interface scale, so the two
+			// don't show as a double corner.
+			style={{ zoom: settings.scale, borderRadius: 8 / (settings.scale || 1) }}
+			inert={isClosing}
+		>
 			<div className="title-bar" data-tauri-drag-region>
-				<span className="title-text" data-tauri-drag-region>
-					{t("settings.title")}
+				<span className="title-brand" data-tauri-drag-region>
+					<AliceLogo />
+					<span className="title-text" data-tauri-drag-region>
+						Alice
+					</span>
 				</span>
-				<button className="close-btn" onClick={handleClose} title={t("settings.closeTitle")}>
-					<X size={12} strokeWidth={1.5} className="close-btn-icon" />
-				</button>
+				<div className="title-actions">
+					{/* Quits Alice entirely: notch, dock and this window. */}
+					<button
+						className="title-btn title-btn--quit"
+						onClick={settings.quitBloom}
+						title={t("ui.settings.quitBloom")}
+						aria-label={t("ui.settings.quitBloom")}
+					>
+						<Power size={13} strokeWidth={2} />
+					</button>
+					<button
+						className="title-btn"
+						onClick={handleClose}
+						title={t("settings.closeTitle")}
+						aria-label={t("settings.closeTitle")}
+					>
+						<X size={12} strokeWidth={2} className="close-btn-icon" />
+					</button>
+				</div>
 			</div>
 
 			<div className="settings-body">
 				<div className="settings-sidebar">
-					<div className="settings-sidebar-intro">
-						<strong>Bloom</strong>
-						<span>{t("ui.settings.makeItYours")}</span>
-					</div>
-					{TABS.map(({ id, icon: Icon }) => (
+					<AliceHost nudge={aliceNudge} tab={activeTab} />
+					{TABS.map(({ id }) => (
 						<button
 							key={id}
-							className={`sidebar-tab ${activeTab === id ? "active" : ""}`}
+							className={`sidebar-tab ${activeTab === id ? "active" : ""}${id === "about" ? " sidebar-tab--last" : ""}`}
 							onClick={() => setActiveTab(id)}
 						>
-							<div className="sidebar-tab-icon">
-								<Icon size={14} strokeWidth={1.5} />
-							</div>
+							<span className="sidebar-tab-dot" aria-hidden="true" />
 							<span>{t(`settings.tabs.${id}`)}</span>
 						</button>
 					))}
@@ -158,7 +185,12 @@ function SettingsApp() {
 					className="settings-content"
 					ref={contentRef}
 					onChangeCapture={(event) => {
+						// Alice reacts to every change: happy for a switch turned on, "oh" when off.
 						const target = event.target as HTMLElement;
+						const input = target as HTMLInputElement;
+						const kind =
+							input.tagName === "INPUT" && input.type === "checkbox" ? (input.checked ? "on" : "off") : "other";
+						setAliceNudge((prev) => ({ n: prev.n + 1, kind }));
 						const id =
 							target.closest<HTMLElement>("[data-preview-id]")?.dataset.previewId ??
 							(target.closest(".settings-disclosure-standalone") ? "status-widgets" : undefined);
@@ -215,7 +247,12 @@ function SettingsApp() {
 						</div>
 					)}
 					<div className="settings-page-heading">
-						<h1>{t(`settings.tabs.${activeTab}`)}</h1>
+						<h1>
+							{t(`settings.tabs.${activeTab}`)}
+							{activeTab === "game" && (
+								<span className="settings-page-tag">{t("ui.gameTab.experimental")}</span>
+							)}
+						</h1>
 						<p>{getTAB_COPY()[activeTab]}</p>
 					</div>
 					<FeaturePreview tab={activeTab} settings={settings} focus={previewFocus} />
@@ -223,6 +260,14 @@ function SettingsApp() {
 						<GeneralTab
 							autostart={settings.autostart}
 							toggleAutostart={settings.toggleAutostart}
+							notchRememberPanel={settings.notchRememberPanel}
+							notchDefaultPanel={settings.notchDefaultPanel}
+							setNotchOpeningPanel={settings.setNotchOpeningPanel}
+							panelOn={{
+								calendar: settings.calendarEnabled,
+								"command-center": settings.controlsPanelEnabled,
+								devices: settings.devicesPanelEnabled
+							}}
 							language={settings.language}
 							handleLanguageChange={settings.handleLanguageChange}
 							timeFormat24h={settings.timeFormat24h}
@@ -260,6 +305,13 @@ function SettingsApp() {
 							toggleEdgeShine={settings.toggleEdgeShine}
 							scale={settings.scale}
 							handleScaleChange={settings.handleScaleChange}
+							notchTransparency={settings.notchTransparency}
+							handleNotchTransparencyChange={settings.handleNotchTransparencyChange}
+							dockEnabled={settings.dockEnabled}
+							dockTransparency={settings.dockTransparency}
+							handleDockTransparencyChange={settings.handleDockTransparencyChange}
+							dockTone={settings.dockTone}
+							handleDockToneChange={settings.handleDockToneChange}
 						/>
 					)}
 					{activeTab === "notch" && (
@@ -268,6 +320,16 @@ function SettingsApp() {
 							setNotchModeValue={settings.setNotchModeValue}
 							notchEdgeDelay={settings.notchEdgeDelay}
 							handleNotchEdgeDelayChange={settings.handleNotchEdgeDelayChange}
+							notchHideOnDesktop={settings.notchHideOnDesktop}
+							toggleNotchHideOnDesktop={settings.toggleNotchHideOnDesktop}
+							notchPeekAlerts={settings.notchPeekAlerts}
+							toggleNotchPeekAlerts={settings.toggleNotchPeekAlerts}
+							shareDownloadMinutes={settings.shareDownloadMinutes}
+							handleShareDownloadMinutesChange={settings.handleShareDownloadMinutesChange}
+							notchCornerSide={settings.notchCornerSide}
+							changeNotchCornerSide={settings.changeNotchCornerSide}
+							notchMonitor={settings.notchMonitor}
+							changeNotchMonitor={settings.changeNotchMonitor}
 							calendarMondayFirst={settings.calendarMondayFirst}
 							toggleCalendarMondayFirst={settings.toggleCalendarMondayFirst}
 							calendarEnabled={settings.calendarEnabled}
@@ -277,10 +339,6 @@ function SettingsApp() {
 							devicesPanelEnabled={settings.devicesPanelEnabled}
 							toggleDevicesPanel={settings.toggleDevicesPanel}
 							enabledPanelCount={settings.enabledPanelCount}
-							notchRememberPanel={settings.notchRememberPanel}
-							toggleNotchRememberPanel={settings.toggleNotchRememberPanel}
-							notchDefaultPanel={settings.notchDefaultPanel}
-							changeNotchDefaultPanel={settings.changeNotchDefaultPanel}
 							timerSoundEnabled={settings.timerSoundEnabled}
 							toggleTimerSound={settings.toggleTimerSound}
 							musicModeEnabled={settings.musicModeEnabled}
@@ -340,6 +398,14 @@ function SettingsApp() {
 							toggleDockExtrasRecycleBin={settings.toggleDockExtrasRecycleBin}
 							dockTaskView={settings.dockTaskView}
 							toggleDockTaskView={settings.toggleDockTaskView}
+							dockTrayButton={settings.dockTrayButton}
+							dockHideOnDesktop={settings.dockHideOnDesktop}
+							toggleDockHideOnDesktop={settings.toggleDockHideOnDesktop}
+							toggleDockTrayButton={settings.toggleDockTrayButton}
+							dockShowDesktop={settings.dockShowDesktop}
+							toggleDockShowDesktop={settings.toggleDockShowDesktop}
+							dockIconSize={settings.dockIconSize}
+							handleDockIconSizeChange={settings.handleDockIconSizeChange}
 							dockExtrasFolders={settings.dockExtrasFolders}
 							toggleDockExtraFolder={settings.toggleDockExtraFolder}
 							dockExtrasCustomFolders={settings.dockExtrasCustomFolders}
@@ -347,6 +413,22 @@ function SettingsApp() {
 							handleRemoveDockExtraFolder={settings.handleRemoveDockExtraFolder}
 							startIcon={settings.startIcon}
 							handleStartIconChange={settings.handleStartIconChange}
+						/>
+					)}
+					{activeTab === "game" && (
+						<GameTab
+							gameModeStyle={settings.gameModeStyle}
+							changeGameModeStyle={settings.changeGameModeStyle}
+							gameModeHotkey={settings.gameModeHotkey}
+							changeGameModeHotkey={settings.changeGameModeHotkey}
+							gameModeEnabled={settings.gameModeEnabled}
+							toggleGameModeEnabled={settings.toggleGameModeEnabled}
+							gameSaver={settings.gameSaver}
+							toggleGameSaver={settings.toggleGameSaver}
+							gameSound={settings.gameSound}
+							toggleGameSound={settings.toggleGameSound}
+							gameModeGames={settings.gameModeGames}
+							changeGameModeGames={settings.changeGameModeGames}
 						/>
 					)}
 					{activeTab === "overlays" && (
@@ -359,6 +441,8 @@ function SettingsApp() {
 							toggleBrightnessOverlay={settings.toggleBrightnessOverlay}
 							brightnessEdgeEnabled={settings.brightnessEdgeEnabled}
 							toggleBrightnessEdge={settings.toggleBrightnessEdge}
+							overlayTransparency={settings.overlayTransparency}
+							onOverlayTransparencyChange={settings.handleOverlayTransparencyChange}
 						/>
 					)}
 					{activeTab === "about" && (

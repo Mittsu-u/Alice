@@ -1,6 +1,6 @@
 import { motion, AnimatePresence, useAnimation } from "framer-motion";
 import { useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef, memo } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getVersion } from "@tauri-apps/api/app";
@@ -21,18 +21,22 @@ import {
 	HeadphonesIcon
 } from "./icons";
 import { CompactMediaPlayer } from "./CompactMediaPlayer";
+import { EdgeBeam } from "./components/EdgeBeam";
 import { useWeather } from "./hooks/useWeather";
 import { useSettingsSync } from "./hooks/useSettingsSync";
 import { t, tCount, resolveLanguage, setLocale, useTranslation, getLocale } from "./i18n";
 import { useTrailingThrottle } from "./hooks/useTrailingThrottle";
 import { useAnnouncement } from "./hooks/useAnnouncement";
 import { useAgentAlerts } from "./hooks/useAgentAlerts";
+import { AGENT_NAMES } from "./agentAlerts";
 import { AgentAlert, AgentLogo } from "./components/AgentAlert";
 import { reloadIfMirrorWasStale } from "./hooks/settingsMirror";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import type { WidgetConfig } from "./components/StatusWidgetConfig";
+import { AliceFace } from "./components/AliceFace";
+import { ALICE_VARIANTS, useAliceHome } from "./aliceWhereabouts";
 import { EdgeSurface } from "./components/EdgeSurface";
 import { ShelfTypeIcon } from "./components/ShelfTypeIcon";
 import { WifiPanel } from "./components/WifiPanel";
@@ -69,8 +73,13 @@ import {
 	Volume2,
 	SunDim,
 	SunMedium,
-	Sun
+	Sun,
+	Smartphone,
+	Check,
+	Gamepad2
 } from "lucide-react";
+import { PhoneShare, SaveRing } from "./components/PhoneShare";
+import { readTransparency, transparencyAlpha } from "./transparency";
 
 /**
  * The notch has two kinds of content:
@@ -83,6 +92,16 @@ import {
  *   between tool panels, including when a live activity occupies the pill.
  */
 type NotchPanel = "calendar" | "command-center" | "devices";
+// Dot mode: how long the light takes to travel, and the phase that holds it
+// (the travel plus its tail gathering into the head).
+const BEAM_DURATION = 520;
+// The orb the notch gathers into before turning into light: its size and how
+// far it hangs below the top edge.
+const ORB_SIZE = 16;
+const ORB_DROP = 7;
+// Corner to corner crosses the whole screen, so the light takes longer.
+const MOVE_BEAM_DURATION = 800;
+
 const NOTCH_PANELS: readonly NotchPanel[] = ["calendar", "command-center", "devices"];
 const asNotchPanel = (value: unknown): NotchPanel | null =>
 	NOTCH_PANELS.includes(value as NotchPanel) ? (value as NotchPanel) : null;
@@ -90,21 +109,29 @@ const asNotchPanel = (value: unknown): NotchPanel | null =>
 // The Connected devices panel grows with its list between these heights;
 // the maximum is the size the panel had before it grew to fit.
 const COMMAND_CENTER_WIDTH = 375;
+// Alice's face beside the collapsed clock, and the room it takes with its gap.
+const NOTCH_FACE_WIDTH = 46;
+const NOTCH_FACE_ROOM = NOTCH_FACE_WIDTH + 8;
+// The row above the open music player where her face sits, and its size.
+const MUSIC_ALICE_ROW = 32;
+const MUSIC_FACE_WIDTH = 68;
 const DEVICES_MIN_HEIGHT = 150;
 const DEVICES_MAX_HEIGHT = 300;
 
-// Pomodoro timer limit.
-const MAX_TIMER_SECONDS = 180 * 60;
+// Timer limit: like a microwave, up to 99 minutes and 99 seconds.
+const MAX_TIMER_SECONDS = 99 * 60 + 99;
+// Each wheel notch over the clock adds or takes away a minute.
+const TIMER_WHEEL_STEP = 60;
 
-// Accept both mm:ss and compact digits ("130" -> 1:30).
+// Accept both mm:ss and compact digits, microwave style: the last two digits
+// are seconds and may go up to 99 ("130" -> 1:30, "99" -> 1:39).
 const timerDigitsToSeconds = (value: string): number | null => {
-	if (!/^\d{1,5}$/.test(value) && !/^\d{1,3}:\d{1,2}$/.test(value)) return null;
+	if (!/^\d{1,4}$/.test(value) && !/^\d{1,2}:\d{1,2}$/.test(value)) return null;
 	const [minutes, seconds] = value.includes(":")
 		? value.split(":")
 		: [value.slice(0, -2) || "0", value.slice(-2)];
-	const secs = Number(seconds);
-	const total = Number(minutes) * 60 + secs;
-	return secs < 60 && total > 0 && total <= MAX_TIMER_SECONDS ? total : null;
+	const total = Number(minutes) * 60 + Number(seconds);
+	return total > 0 && total <= MAX_TIMER_SECONDS ? total : null;
 };
 
 const timerSecondsToDigits = (seconds: number): string => {
@@ -174,6 +201,49 @@ const playTimerChime = () => {
 	});
 };
 
+// Game mode on: a quick rising sweep that lands on a bright two-note
+// sparkle. Off: the same voice falling back down, softer and shorter.
+const playGameModeSound = (on: boolean) => {
+	const ctx = getTimerChimeCtx();
+	if (!ctx) return;
+	const start = ctx.currentTime + 0.02;
+	const master = ctx.createGain();
+	master.gain.value = 0.35;
+	master.connect(ctx.destination);
+
+	const tone = (
+		type: OscillatorType,
+		from: number,
+		to: number,
+		at: number,
+		length: number,
+		peak: number
+	) => {
+		const osc = ctx.createOscillator();
+		const gain = ctx.createGain();
+		osc.type = type;
+		osc.frequency.setValueAtTime(from, start + at);
+		osc.frequency.exponentialRampToValueAtTime(to, start + at + length * 0.6);
+		gain.gain.setValueAtTime(0.0001, start + at);
+		gain.gain.exponentialRampToValueAtTime(peak, start + at + 0.015);
+		gain.gain.exponentialRampToValueAtTime(0.0001, start + at + length);
+		osc.connect(gain);
+		gain.connect(master);
+		osc.start(start + at);
+		osc.stop(start + at + length + 0.05);
+	};
+
+	if (on) {
+		tone("triangle", 330, 660, 0, 0.22, 0.28);
+		tone("sine", 987.77, 987.77, 0.12, 0.35, 0.22);
+		tone("sine", 1318.51, 1318.51, 0.22, 0.55, 0.2);
+	} else {
+		tone("triangle", 660, 330, 0, 0.24, 0.22);
+		tone("sine", 659.25, 659.25, 0.1, 0.3, 0.14);
+		tone("sine", 493.88, 493.88, 0.2, 0.45, 0.12);
+	}
+};
+
 // Simple SVG icons
 function WifiIcon({ enabled, connected }: { enabled: boolean; connected: boolean }) {
 	return (
@@ -212,6 +282,28 @@ function TrayIcon() {
 			<rect x="15" y="3" width="6" height="6" rx="1" />
 			<rect x="15" y="15" width="6" height="6" rx="1" />
 			<rect x="3" y="15" width="6" height="6" rx="1" />
+		</svg>
+	);
+}
+
+// Shown instead of the battery on desktops, which run on mains power only.
+function PlugIcon() {
+	return (
+		<svg
+			width="13"
+			height="13"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="2.2"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+		>
+			<path d="M12 22v-5" />
+			<path d="M9 8V2" />
+			<path d="M15 8V2" />
+			<path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
 		</svg>
 	);
 }
@@ -378,6 +470,33 @@ export const Visualizer = memo(function Visualizer({
 		</div>
 	);
 });
+
+// The ring around the timer: a thin track, the part already passed in the
+// text colour, and a knob where it ends.
+function TimerRing({ fraction }: { fraction: number }) {
+	const r = 56;
+	const length = 2 * Math.PI * r;
+	const angle = 2 * Math.PI * fraction;
+	return (
+		<svg className="timer-ring" width="120" height="120" viewBox="0 0 120 120" aria-hidden="true">
+			<circle className="timer-ring-track" cx="60" cy="60" r={r} fill="none" strokeWidth="1.5" />
+			{fraction > 0 && (
+				<circle
+					cx="60"
+					cy="60"
+					r={r}
+					fill="none"
+					stroke="currentColor"
+					strokeWidth="1.5"
+					strokeLinecap="round"
+					strokeDasharray={`${length * fraction} ${length}`}
+					transform="rotate(-90 60 60)"
+				/>
+			)}
+			<circle cx={60 + r * Math.sin(angle)} cy={60 - r * Math.cos(angle)} r="4.5" fill="currentColor" />
+		</svg>
+	);
+}
 
 // Odometer-style digit for the timer clock. When the value changes the old
 // digit rolls up and out while the new one rolls in from below with a slight
@@ -641,6 +760,17 @@ function App() {
 	const [isCharging, setIsCharging] = useState(false);
 	// Fetched when the pointer reaches the battery widget, for its tooltip.
 	const [batteryDetails, setBatteryDetails] = useState<BatteryDetails | null>(null);
+	// Whether this PC has a battery at all. The web Battery API reports a
+	// desktop as "100%, charging", so ask Windows instead (null until known).
+	const [hasBattery, setHasBattery] = useState<boolean | null>(null);
+	useEffect(() => {
+		invoke<BatteryDetails>("get_battery_details")
+			.then((details) => {
+				setBatteryDetails(details);
+				setHasBattery(details.present);
+			})
+			.catch(() => {});
+	}, []);
 	// The status widget whose tooltip is open, the side of the pill it hangs
 	// from, and the distance from the widget to just past that edge.
 	const [statusTooltip, setStatusTooltip] = useState<{
@@ -669,34 +799,65 @@ function App() {
 		eventPeekTimeoutRef.current = setTimeout(() => setEventPeek(false), duration);
 	}, []);
 
+	// The notch's own transparency, 0% solid to 100% clear (Settings > Appearance).
+	const [notchTransparency, setNotchTransparency] = useState(() =>
+		readTransparency(
+			localStorage.getItem("bloom-notch-transparency"),
+			localStorage.getItem("bloom-theme-opacity"),
+			localStorage.getItem("bloom-notch-opacity")
+		)
+	);
+
+	// Which top corner the notch tucks into in dot mode.
+	const [cornerSide, setCornerSide] = useState<"left" | "right">(() =>
+		localStorage.getItem("bloom-notch-corner-side") === "right" ? "right" : "left"
+	);
+
 	const [notchMode, setNotchMode] = useState(() => {
 		const raw = localStorage.getItem("bloom-notch-mode") || "fixed";
-		if (raw === "auto-hide") return "smart";
+		// "Peek" is now "Se esconde solo" with both of its switches on.
+		if (raw === "auto-hide" || raw === "peek") return "smart";
 		return raw;
 	});
+	// Se esconde solo: also hidden over an empty desktop, and peeking out for
+	// a few seconds on alerts while hidden.
+	const [notchHideOnDesktop, setNotchHideOnDesktop] = useState(() => {
+		if (localStorage.getItem("bloom-notch-mode") === "peek") return true;
+		return localStorage.getItem("bloom-notch-hide-desktop") === "true";
+	});
+	const [notchPeekAlerts, setNotchPeekAlerts] = useState(
+		() => localStorage.getItem("bloom-notch-peek-alerts") !== "false"
+	);
+	const peeksOnAlerts = notchMode === "smart" && notchPeekAlerts;
 
 	useEffect(() => {
-		if (isReady && prevChargingRef.current !== null && prevChargingRef.current !== isCharging) {
+		if (
+			hasBattery !== false &&
+			isReady &&
+			prevChargingRef.current !== null &&
+			prevChargingRef.current !== isCharging
+		) {
 			setShowPowerPulse(true);
-			if (notchMode === "peek") triggerEventPeek(4000);
+			if (peeksOnAlerts) triggerEventPeek(4000);
 			if (powerPulseTimeoutRef.current) clearTimeout(powerPulseTimeoutRef.current);
 			powerPulseTimeoutRef.current = setTimeout(() => {
 				setShowPowerPulse(false);
 			}, 4000);
 		}
 		prevChargingRef.current = isCharging;
-	}, [isCharging, isReady, notchMode, triggerEventPeek]);
+	}, [hasBattery, isCharging, isReady, peeksOnAlerts, triggerEventPeek]);
 
 	useEffect(() => {
 		// Trigger pulse when dropping below threshold while discharging
 		if (
+			hasBattery !== false &&
 			isReady &&
 			batteryLevel <= lowBatteryThreshold &&
 			!isCharging &&
 			!lowBatteryPulseShownRef.current
 		) {
 			setShowLowBatteryPulse(true);
-			if (notchMode === "peek") triggerEventPeek(5000);
+			if (peeksOnAlerts) triggerEventPeek(5000);
 			lowBatteryPulseShownRef.current = true;
 			setTimeout(() => setShowLowBatteryPulse(false), 5000);
 		}
@@ -705,7 +866,7 @@ function App() {
 		if (isCharging || batteryLevel > lowBatteryThreshold) {
 			lowBatteryPulseShownRef.current = false;
 		}
-	}, [batteryLevel, isCharging, lowBatteryThreshold, isReady, notchMode, triggerEventPeek]);
+	}, [batteryLevel, hasBattery, isCharging, lowBatteryThreshold, isReady, peeksOnAlerts, triggerEventPeek]);
 
 	// Weather state (managed by useWeather hook)
 
@@ -718,6 +879,63 @@ function App() {
 		has_media: false
 	});
 	const [albumArtUrl, setAlbumArtUrl] = useState<string | null>(null);
+	// The album art's average colour, which tints the notch (and its edge
+	// flares) behind the ambient glow so no dark corner shows beside it.
+	const [albumTint, setAlbumTint] = useState<string | null>(null);
+	useEffect(() => {
+		if (!albumArtUrl) {
+			setAlbumTint(null);
+			return;
+		}
+		let cancelled = false;
+		const img = new Image();
+		img.onload = () => {
+			if (cancelled) return;
+			try {
+				const size = 16;
+				const canvas = document.createElement("canvas");
+				canvas.width = size;
+				canvas.height = size;
+				const ctx = canvas.getContext("2d", { willReadFrequently: true });
+				if (!ctx) return;
+				ctx.drawImage(img, 0, 0, size, size);
+				const data = ctx.getImageData(0, 0, size, size).data;
+				let r = 0;
+				let g = 0;
+				let b = 0;
+				let n = 0;
+				for (let i = 0; i < data.length; i += 4) {
+					if (data[i + 3] < 128) continue;
+					r += data[i];
+					g += data[i + 1];
+					b += data[i + 2];
+					n++;
+				}
+				if (n > 0) {
+					setAlbumTint(`rgb(${Math.round(r / n)} ${Math.round(g / n)} ${Math.round(b / n)})`);
+				}
+			} catch {
+				// A cross-origin image taints the canvas; keep the theme colour.
+				setAlbumTint(null);
+			}
+		};
+		img.src = albumArtUrl;
+		return () => {
+			cancelled = true;
+		};
+	}, [albumArtUrl]);
+	// A light album colour turns the notch's text and icons dark, since the
+	// glow behind them (the art, blurred and brightened) is light too.
+	const albumTintLight = useMemo(() => {
+		const m = albumTint?.match(/rgb\((\d+) (\d+) (\d+)\)/);
+		if (!m) return false;
+		const lin = (v: number) => {
+			const c = v / 255;
+			return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+		};
+		const [r, g, b] = [m[1], m[2], m[3]].map((v) => lin(Number(v)));
+		return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.32;
+	}, [albumTint]);
 	const [albumArtKey, setAlbumArtKey] = useState(0);
 	const [volume, setVolume] = useState(0.5);
 	const [isMuted, setIsMuted] = useState(false);
@@ -752,6 +970,31 @@ function App() {
 	});
 
 	const [windowLabel, setWindowLabel] = useState<string>("");
+	// A notch still saved as "peek" (an older version, or onboarding)
+	// becomes "smart" with the matching switches; the main window saves it.
+	const applyNotchMode = useCallback(
+		(value: unknown) => {
+			const raw = String(value ?? "fixed");
+			if (raw === "peek") {
+				setNotchMode("smart");
+				setNotchHideOnDesktop(true);
+				setNotchPeekAlerts(true);
+				if (getCurrentWebviewWindow().label === "main") {
+					for (const [key, v] of [
+						["bloom-notch-hide-desktop", "true"],
+						["bloom-notch-peek-alerts", "true"],
+						["bloom-notch-mode", "smart"]
+					]) {
+						localStorage.setItem(key, v);
+						invoke("save_setting", { key, value: v }).catch(console.error);
+					}
+				}
+				return;
+			}
+			setNotchMode(raw === "auto-hide" ? "smart" : raw);
+		},
+		[]
+	);
 	useEffect(() => {
 		setWindowLabel(getCurrentWebviewWindow().label);
 	}, []);
@@ -777,7 +1020,7 @@ function App() {
 				return;
 			}
 			setShowUpdatePulse(true);
-			if (notchMode === "peek") triggerEventPeek(6000);
+			if (peeksOnAlerts) triggerEventPeek(6000);
 			if (updatePulseTimerRef.current) clearTimeout(updatePulseTimerRef.current);
 			updatePulseTimerRef.current = setTimeout(() => {
 				setShowUpdatePulse(false);
@@ -800,7 +1043,7 @@ function App() {
 			unlisten?.();
 			if (updatePulseTimerRef.current) clearTimeout(updatePulseTimerRef.current);
 		};
-	}, [windowLabel, notchMode, triggerEventPeek]);
+	}, [windowLabel, peeksOnAlerts, triggerEventPeek]);
 
 	// Remote announcement shown as a persistent notch card until dismissed.
 	const {
@@ -835,8 +1078,137 @@ function App() {
 	const announcementOpenRef = useRef(false);
 	announcementOpenRef.current = announcementOpen;
 
-	const [isVisible, setIsVisible] = useState(true);
+	// Hidden for a full-screen app (systemVisible false) unless game mode
+	// (Ctrl+Alt+N) keeps the notch over it.
+	const [systemVisible, setIsVisible] = useState(true);
+	const [gameModeActive, setGameModeActive] = useState(false);
+	const [gameModeStyle, setGameModeStyle] = useState<"always" | "hover">(() =>
+		localStorage.getItem("bloom-game-mode") === "always" ? "always" : "hover"
+	);
+	// Bloom's resource saver while game mode is on (Settings > Game mode).
+	const [gameSaverEnabled, setGameSaverEnabled] = useState(
+		() => localStorage.getItem("bloom-game-mode-saver") === "true"
+	);
+	const saverActive = gameModeActive && gameSaverEnabled;
+	// A sound when game mode turns on or off (Settings > Game mode).
+	const gameSoundRef = useRef(localStorage.getItem("bloom-game-mode-sound") !== "false");
+	// A short notice when game mode turns on or off.
+	const [gameToast, setGameToast] = useState<{ on: boolean; id: number } | null>(null);
+	const gameToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const isVisible = systemVisible || gameModeActive || !!gameToast;
+	// Game mode over a full-screen app, in its "until the cursor comes" style.
+	const gameModeHover = gameModeActive && !systemVisible && gameModeStyle === "hover";
 	const [isImpacted, setIsImpacted] = useState(false);
+	// "Dot" mode: right-click the clock and the notch shrinks, a light carries
+	// it to a small dot near the top-left corner, and clicking the dot brings it
+	// back. Phases run in order: collapsing -> toDot -> dot, then fromDot ->
+	// expanding -> off. Remembered across restarts.
+	// "moving": tucked away, the light runs along the top edge to the other
+	// corner after the corner setting changes.
+	type DotPhase = "off" | "collapsing" | "toDot" | "dot" | "fromDot" | "expanding" | "moving";
+	const [dotPhase, setDotPhase] = useState<DotPhase>(() =>
+		localStorage.getItem("bloom-notch-dot") === "true" ? "dot" : "off"
+	);
+	const dotRef = useRef<HTMLDivElement>(null);
+	// While tucked into the corner: the last thing the notch would have shown
+	// (a new song, a device, low battery, an agent), lighting up the corner tab
+	// until it's hovered; and a play/pause button beside it while music plays.
+	const [cornerNotice, setCornerNotice] = useState<{ id: number; text: string } | null>(null);
+	const [cornerHover, setCornerHover] = useState(false);
+	const cornerPlayRef = useRef<HTMLButtonElement>(null);
+	const cornerNoticeRef = useRef<HTMLDivElement>(null);
+	const cornerTimerRef = useRef<HTMLDivElement>(null);
+	// The red pulse for a finished timer stops once the tab has been hovered;
+	// the tab stays red until the timer is dealt with.
+	const [timerDoneSeen, setTimerDoneSeen] = useState(false);
+	// Hovered mid-pulse: wait for the pulse to fade back before stopping, so
+	// it always settles on the same soft red.
+	const timerDoneStopPendingRef = useRef(false);
+	// The cursor near the top-left corner (reported by the backend, which
+	// watches it without making that area take clicks): reveals play/pause.
+	const [cornerNear, setCornerNear] = useState(false);
+	useEffect(() => {
+		// Leaving waits a moment, so a quick swipe past doesn't flicker them.
+		let hideTimer: number | null = null;
+		const unlisten = listen<boolean>("notch-corner-near", (e) => {
+			if (hideTimer !== null) {
+				window.clearTimeout(hideTimer);
+				hideTimer = null;
+			}
+			if (e.payload) setCornerNear(true);
+			else
+				hideTimer = window.setTimeout(() => {
+					hideTimer = null;
+					setCornerNear(false);
+				}, 250);
+		});
+		return () => {
+			if (hideTimer !== null) window.clearTimeout(hideTimer);
+			unlisten.then((f) => f());
+		};
+	}, []);
+	const dotTimersRef = useRef<number[]>([]);
+	// The light along the top edge. It lives apart from dotPhase so it always
+	// finishes its landing, and the phase after it (the tab, or the notch
+	// growing back) starts when the light actually arrives rather than after
+	// a fixed time a slow frame could outrun.
+	const [beam, setBeam] = useState<{ id: number; from: number; to: number; duration: number } | null>(
+		null
+	);
+	const beamIdRef = useRef(0);
+	const beamArrivedRef = useRef(0);
+	const beamArriveRef = useRef<() => void>(() => {});
+	const dotLater = (fn: () => void, ms: number) => {
+		dotTimersRef.current.push(window.setTimeout(fn, ms));
+	};
+	const arriveBeam = (id: number) => {
+		if (beamArrivedRef.current === id || beamIdRef.current !== id) return;
+		beamArrivedRef.current = id;
+		beamArriveRef.current();
+	};
+	const startBeam = (from: number, to: number, duration: number, onArrive: () => void) => {
+		const id = ++beamIdRef.current;
+		beamArriveRef.current = onArrive;
+		setBeam({ id, from, to, duration });
+		// If frames stall altogether (window hidden), don't wait forever.
+		dotLater(() => arriveBeam(id), duration * 2.5);
+	};
+
+	const runDotPhases = (steps: [DotPhase, number][]) => {
+		dotTimersRef.current.forEach((id) => window.clearTimeout(id));
+		dotTimersRef.current = [];
+		let at = 0;
+		for (const [phase, delay] of steps) {
+			at += delay;
+			if (at === 0) setDotPhase(phase);
+			else dotTimersRef.current.push(window.setTimeout(() => setDotPhase(phase), at));
+		}
+	};
+	// The corner the tab is drawn in. It follows the setting, but while tucked
+	// away a change travels there first; the Settings window keeps the choice
+	// locked until the light lands (notch-corner-moving).
+	const [cornerShown, setCornerShown] = useState(cornerSide);
+	const cornerShownRef = useRef(cornerShown);
+	cornerShownRef.current = cornerShown;
+	// Where the light starts and lands, from the latest render.
+	const cornerXRef = useRef<(side: "left" | "right") => number>(() => 0);
+	const notchCenterXRef = useRef(0);
+	useEffect(() => {
+		if (cornerSide === cornerShown) return;
+		if (dotPhase === "dot") {
+			setCornerShown(cornerSide);
+			emit("notch-corner-moving", true).catch(() => {});
+			runDotPhases([["moving", 0]]);
+			startBeam(cornerXRef.current(cornerShown), cornerXRef.current(cornerSide), MOVE_BEAM_DURATION, () => {
+				setDotPhase("dot");
+				emit("notch-corner-moving", false).catch(() => {});
+			});
+		} else if (dotPhase === "off") {
+			setCornerShown(cornerSide);
+		}
+		// Mid-way into or out of the corner: wait, this runs again once it lands.
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [cornerSide, dotPhase, cornerShown]);
 	const [isExpanded, setIsExpanded] = useState(false);
 	const [startupAnimating, setStartupAnimating] = useState(false);
 	const [bloomMode, setBloomMode] = useState<BloomMode>("status");
@@ -871,6 +1243,7 @@ function App() {
 	const leftWidgetsRef = useRef<HTMLDivElement>(null);
 	const rightWidgetsRef = useRef<HTMLDivElement>(null);
 	const timeCenterRef = useRef<HTMLDivElement>(null);
+	const { home: aliceHome } = useAliceHome("notch");
 	const musicBubbleRef = useRef<HTMLButtonElement>(null);
 	const shelfBubbleRef = useRef<HTMLButtonElement>(null);
 	const agentBubbleRef = useRef<HTMLButtonElement>(null);
@@ -878,6 +1251,10 @@ function App() {
 	// The pill's target box in window CSS px, and the sender that applies the
 	// notch window's region (holding earlier regions while it shrinks).
 	const pillTargetRef = useRef<RegionRect | null>(null);
+	// The dot-mode light's travel path, while it moves (see dotPhase).
+	const dotRegionRef = useRef<RegionRect | null>(null);
+	// While the corner notice is open: the tab, the card and the leave margin.
+	const cornerHoverRegionRef = useRef<RegionRect | null>(null);
 	const sendNotchRegion = useMemo(
 		() =>
 			createRegionSender((rects) => {
@@ -892,6 +1269,8 @@ function App() {
 	const updateNotchRegion = () => {
 		const wanted: RegionRect[] = [];
 		if (pillTargetRef.current) wanted.push(pillTargetRef.current);
+		if (dotRegionRef.current) wanted.push(dotRegionRef.current);
+		if (cornerHoverRegionRef.current) wanted.push(cornerHoverRegionRef.current);
 		// Each floating part, padded to cover what it paints outside its box: a
 		// tooltip card's shadow reaches 20px out plus a 6px drop, a bubble's
 		// glow less, and the screen corners nothing.
@@ -899,7 +1278,11 @@ function App() {
 			...measureElements([
 				[".activity-bubble", 16],
 				[".status-tooltip", 28],
-				[".screen-corner", 0]
+				[".screen-corner", 0],
+				[".notch-corner-tab", 16],
+				[".notch-corner-play", 16],
+				[".notch-corner-notice", 24],
+				[".notch-corner-timer", 24]
 			])
 		);
 		sendNotchRegion(wanted);
@@ -920,8 +1303,12 @@ function App() {
 		!agentAlert &&
 		!agentAlertOnScreen &&
 		!deviceAlertOnScreen &&
-		((notchMode === "smart" && isOverlapped && interactionState === "none") ||
-			(notchMode === "peek" && interactionState === "none" && !eventPeek));
+		!gameToast &&
+		((notchMode === "smart" &&
+			(isOverlapped || notchHideOnDesktop) &&
+			interactionState === "none" &&
+			!(peeksOnAlerts && eventPeek)) ||
+			(gameModeHover && interactionState === "none"));
 
 	useEffect(() => {
 		if (isAnyInteraction) {
@@ -952,7 +1339,11 @@ function App() {
 		const updateRect = () => {
 			if (bloomRef.current && windowLabel === "main") {
 				// Activity bubbles sit beside the pill and must stay clickable too.
-				const rects = [bloomRef.current, musicBubbleRef.current, shelfBubbleRef.current, agentBubbleRef.current]
+				const rects = (
+					dotPhase === "dot" && dotRef.current
+						? [dotRef.current, cornerPlayRef.current, cornerNoticeRef.current, cornerTimerRef.current]
+						: [bloomRef.current, musicBubbleRef.current, shelfBubbleRef.current, agentBubbleRef.current]
+				)
 					.filter((el): el is NonNullable<typeof el> => el !== null)
 					.map((el) => el.getBoundingClientRect());
 				const left = Math.min(...rects.map((r) => r.left));
@@ -982,7 +1373,7 @@ function App() {
 			window.removeEventListener("resize", updateRect);
 			observer.disconnect();
 		};
-	}, [isExpanded, isHidden, windowLabel, scale]);
+	}, [isExpanded, isHidden, windowLabel, scale, dotPhase, mediaInfo.has_media, cornerNear, cornerHover]);
 
 	useEffect(() => {
 		if (!windowLabel) return;
@@ -1210,11 +1601,30 @@ function App() {
 				const thresholdStr = getVal("bloom-low-battery-threshold", "20");
 				if (thresholdStr) setLowBatteryThreshold(parseInt(thresholdStr as string));
 
-				const nMode = getVal("bloom-notch-mode", "fixed");
-				if (nMode) {
-					const mapped = nMode === "auto-hide" ? "smart" : nMode;
-					setNotchMode(mapped);
+				setCornerSide(getVal("bloom-notch-corner-side", "left") === "right" ? "right" : "left");
+				const savedTransparency = getVal("bloom-notch-transparency");
+				const transparency = readTransparency(
+					savedTransparency,
+					getVal("bloom-theme-opacity"),
+					getVal("bloom-notch-opacity")
+				);
+				setNotchTransparency(transparency);
+				// Older versions kept a share of the theme's opacity: save what it
+				// worked out to, so it no longer follows the theme.
+				if (savedTransparency === null && getCurrentWebviewWindow().label === "main") {
+					localStorage.setItem("bloom-notch-transparency", String(transparency));
+					invoke("save_setting", {
+						key: "bloom-notch-transparency",
+						value: String(transparency)
+					}).catch(console.error);
 				}
+
+				setNotchHideOnDesktop(getVal("bloom-notch-hide-desktop") === "true");
+				setGameSaverEnabled(getVal("bloom-game-mode-saver") === "true");
+				gameSoundRef.current = getVal("bloom-game-mode-sound") !== "false";
+				setNotchPeekAlerts(getVal("bloom-notch-peek-alerts") !== "false");
+				const nMode = getVal("bloom-notch-mode", "fixed");
+				if (nMode) applyNotchMode(nMode);
 
 				if (windowLabel === "main") {
 					const firstRun = localStorage.getItem("bloom-first-run") === null;
@@ -1270,6 +1680,19 @@ function App() {
 		const unlistenVisibility = listen<boolean>("visibility-change", (event) => {
 			setIsVisible(event.payload);
 		});
+		const unlistenGameMode = listen<boolean>("game-mode-changed", (event) => {
+			const on = !!event.payload;
+			setGameModeActive(on);
+			if (gameSoundRef.current && getCurrentWebviewWindow().label === "main") {
+				playGameModeSound(on);
+			}
+			setGameToast({ on, id: Date.now() });
+			if (gameToastTimerRef.current) clearTimeout(gameToastTimerRef.current);
+			gameToastTimerRef.current = setTimeout(() => setGameToast(null), 2200);
+		});
+		invoke<boolean>("get_game_mode")
+			.then((active) => setGameModeActive(!!active))
+			.catch(() => {});
 
 		const unlistenNotchOverlap = listen<boolean>("notch-overlap", (event) => {
 			setIsOverlapped(event.payload);
@@ -1288,6 +1711,7 @@ function App() {
 
 		return () => {
 			unlistenVisibility.then((f) => f());
+			unlistenGameMode.then((f) => f());
 			unlistenNotchOverlap.then((f) => f());
 			unlistenNotchEdgeHover.then((f) => f());
 			unlistenNotchPointerLeft.then((f) => f());
@@ -1322,7 +1746,20 @@ function App() {
 			"bloom-low-battery-threshold": setLowBatteryThreshold,
 			"bloom-dock-enabled": setDockEnabled,
 			"bloom-dock-mode": setDockMode,
-			"bloom-notch-mode": setNotchMode,
+			"bloom-notch-mode": applyNotchMode,
+			"bloom-notch-hide-desktop": (value) => setNotchHideOnDesktop(String(value) === "true"),
+			"bloom-game-mode-saver": (value) => setGameSaverEnabled(String(value) === "true"),
+			"bloom-game-mode-sound": (value) => {
+				gameSoundRef.current = String(value) !== "false";
+			},
+			"bloom-notch-peek-alerts": (value) => setNotchPeekAlerts(String(value) !== "false"),
+			"bloom-notch-transparency": (value) => {
+				const n = parseInt(String(value));
+				if (Number.isFinite(n)) setNotchTransparency(Math.min(100, Math.max(0, n)));
+			},
+			"bloom-game-mode": (value) => setGameModeStyle(String(value) === "always" ? "always" : "hover"),
+			"bloom-notch-corner-side": (value) =>
+				setCornerSide(String(value) === "right" ? "right" : "left"),
 			"bloom-status-widgets": (value) => {
 				try {
 					const parsed = JSON.parse(value);
@@ -1603,6 +2040,11 @@ function App() {
 		// Only this tile's own drag suppresses the click; a stale flag from a
 		// previous tile's drag-out must not swallow it.
 		if (st && st.id === item.id && st.dragging) return;
+		// While sharing with a phone, a click saves the file to Downloads.
+		if ((phoneShareActive || phoneShareEnded) && item.type === "file" && item.path) {
+			saveShelfFile(item.path);
+			return;
+		}
 		openShelfItem(item);
 	};
 
@@ -1673,10 +2115,50 @@ function App() {
 	const notchPinnedRef = useRef(false);
 	const releaseDeferredRef = useRef(false);
 
+	// Leaving the notch's box does not close it right away: the pointer gets
+	// HOVER_RELEASE_MARGIN px of slack around it, so overshooting the edge of an
+	// expanded panel (the music player, say) by a little keeps it open. The
+	// backend widens the interactive rect by more than this while hovered, so
+	// the webview keeps seeing the pointer inside the margin.
+	const HOVER_RELEASE_MARGIN = 80;
+	const hoverReleaseCleanupRef = useRef<(() => void) | null>(null);
+	const cancelHoverRelease = () => {
+		hoverReleaseCleanupRef.current?.();
+		hoverReleaseCleanupRef.current = null;
+	};
+	const beginHoverRelease = () => {
+		cancelHoverRelease();
+		const finish = () => {
+			cancelHoverRelease();
+			releaseNotchHover();
+		};
+		const onMove = (e: MouseEvent) => {
+			const el = bloomRef.current;
+			if (!el) return finish();
+			const r = el.getBoundingClientRect();
+			const m = HOVER_RELEASE_MARGIN;
+			if (
+				e.clientX < r.left - m ||
+				e.clientX > r.right + m ||
+				e.clientY < r.top - m ||
+				e.clientY > r.bottom + m
+			) {
+				finish();
+			}
+		};
+		window.addEventListener("mousemove", onMove);
+		document.documentElement.addEventListener("mouseleave", finish);
+		hoverReleaseCleanupRef.current = () => {
+			window.removeEventListener("mousemove", onMove);
+			document.documentElement.removeEventListener("mouseleave", finish);
+		};
+	};
+
 	// Shared hover-release, called on DOM hover end and when the backend
 	// reports the pointer left the (now click-through) notch window. Closes an
 	// open notch, remembering its panel, and returns to the resting mode.
 	const releaseNotchHover = () => {
+		cancelHoverRelease();
 		// A view being typed into (a Wi-Fi password) keeps the notch open; the
 		// release happens once it lets go, if the pointer is still away.
 		if (notchPinnedRef.current) {
@@ -1711,11 +2193,16 @@ function App() {
 		}
 	};
 
+	const clearShelfCollapseRef = useRef<() => void>(() => {});
+	clearShelfCollapseRef.current = clearShelfCollapse;
+
 	const collapseShelfSoon = (delay = 1800) => {
 		clearShelfCollapse();
 		shelfCollapseTimer.current = window.setTimeout(() => {
 			shelfCollapseTimer.current = null;
 			if (bloomModeRef.current !== "shelf") return;
+			// Kept open while a phone is on the share page.
+			if (notchPinnedRef.current) return;
 			setIsOpen(false);
 			setBloomMode(restingModeRef.current);
 		}, delay);
@@ -1756,6 +2243,8 @@ function App() {
 			setShelfNotice(null);
 		}, 2600);
 	};
+	const showShelfNoticeRef = useRef(showShelfNotice);
+	showShelfNoticeRef.current = showShelfNotice;
 
 	const addShelfItems = (paths: string[]) => {
 		if (paths.length === 0) return;
@@ -1791,6 +2280,228 @@ function App() {
 		markShelfNew(added.map((i) => i.id));
 		setShelfItems([...added, ...prev]);
 	};
+
+	// Passing files with a phone (see phone_share.rs): the shelf's files are
+	// offered on a page the phone opens from a QR code, and files sent from
+	// the phone land in Downloads\Bloom and on the shelf.
+	const [phoneShareUrl, setPhoneShareUrl] = useState<string | null>(null);
+	const [phoneShareActive, setPhoneShareActive] = useState(false);
+	const [phoneShareEnded, setPhoneShareEnded] = useState(false);
+	// Windows has the network marked as Public: the link isn't encrypted.
+	const [phonePublicNetwork, setPhonePublicNetwork] = useState(false);
+	const phoneShareActiveRef = useRef(false);
+	phoneShareActiveRef.current = phoneShareActive;
+	const [phoneShareView, setPhoneShareView] = useState(false);
+	const [phoneShareError, setPhoneShareError] = useState<string | null>(null);
+	const [phoneConnected, setPhoneConnected] = useState(false);
+	// Files on their way from the phone: a tile with a progress bar each, and
+	// the paths just saved, which show a green check over their tile for a moment.
+	const [phoneUploads, setPhoneUploads] = useState<
+		{ id: number; name: string; received: number; total: number; state: "progress" | "error" }[]
+	>([]);
+	const [phoneUploadDone, setPhoneUploadDone] = useState<Set<string>>(new Set());
+	const phoneLastPingRef = useRef(0);
+	// While sharing, clicking a file on the shelf saves it to Downloads: a ring
+	// fills round an arrow on its tile, then a check.
+	const [shelfSaves, setShelfSaves] = useState<
+		Record<string, { fraction: number; state: "progress" | "done" | "error"; started: number }>
+	>({});
+	const shelfSavesRef = useRef(shelfSaves);
+	shelfSavesRef.current = shelfSaves;
+	const dropShelfSave = (path: string) =>
+		setShelfSaves((all) => {
+			const next = { ...all };
+			delete next[path];
+			return next;
+		});
+	const saveShelfFile = (path: string) => {
+		if (shelfSavesRef.current[path]) return;
+		setShelfSaves((all) => ({ ...all, [path]: { fraction: 0, state: "progress", started: Date.now() } }));
+		invoke("shelf_save_to_downloads", { path }).catch(() => {
+			setShelfSaves((all) => ({ ...all, [path]: { ...all[path], state: "error" } }));
+			window.setTimeout(() => dropShelfSave(path), 2200);
+		});
+	};
+	// Where the phone view's back button goes: the Command Center when it
+	// was opened from there, otherwise the shelf's files.
+	const [phoneShareFrom, setPhoneShareFrom] = useState<"shelf" | "command-center">("shelf");
+	const shelfFilePaths = (items: ShelfItem[]) =>
+		items.filter((i) => i.type === "file" && i.path).map((i) => i.path as string);
+	const startPhoneShare = () => {
+		setPhoneShareView(true);
+		setPhoneShareActive(true);
+		setPhoneShareError(null);
+		invoke<{ url: string; public_network: boolean }>("phone_share_start", {
+			files: shelfFilePaths(shelfItemsRef.current)
+		})
+			.then((info) => {
+				setPhoneShareUrl(info.url);
+				setPhonePublicNetwork(info.public_network);
+			})
+			.catch((e) => {
+				setPhoneShareActive(false);
+				setPhoneShareUrl(null);
+				setPhoneShareError(
+					String(e) === "no-network" ? t("ui.phoneShare.noNetwork") : t("ui.phoneShare.failed")
+				);
+			});
+	};
+	// Ends sharing from the PC (the phone's page has its own Finish button,
+	// which arrives as phone-share-stopped).
+	const stopPhoneShare = () => {
+		invoke("phone_share_end").catch(() => {});
+		markPhoneShareEnded();
+	};
+	// Ended, from either side: the shelf keeps everything, a click still
+	// saves to Downloads, and "All done" closes it all.
+	const markPhoneShareEnded = () => {
+		setPhoneShareEnded(true);
+		setPhoneShareActive(false);
+		setPhoneShareUrl(null);
+		setPhoneShareView(false);
+		setPhoneConnected(false);
+		setPhoneShareError(null);
+		setPhoneUploads([]);
+		phoneLastPingRef.current = 0;
+		setNotchPinnedRef.current(false);
+	};
+	const markPhoneShareEndedRef = useRef(markPhoneShareEnded);
+	markPhoneShareEndedRef.current = markPhoneShareEnded;
+	// "All done": leaves sharing for good, emptying the shelf and closing it.
+	const finishPhoneShare = () => {
+		setPhoneShareEnded(false);
+		setShelfSaves({});
+		setPhoneUploadDone(new Set());
+		setShelfItems([]);
+		clearShelfCollapseRef.current();
+		setIsOpen(false);
+		setBloomMode(restingModeRef.current);
+	};
+	const addShelfItemsRef = useRef<(paths: string[]) => void>(() => {});
+	const setNotchPinnedRef = useRef<(pinned: boolean) => void>(() => {});
+	useEffect(() => {
+		if (windowLabel !== "main") return;
+		const unlisteners: Promise<() => void>[] = [
+			// The phone opened the page: show the shelf and keep the notch open
+			// while the phone is there, to drop files for it or watch uploads.
+			listen("phone-share-connected", () => {
+				phoneLastPingRef.current = Date.now();
+				setPhoneConnected(true);
+				setPhoneShareView(false);
+				clearShelfCollapseRef.current();
+				setIsHovered(true);
+				setIsOpen(true);
+				setBloomMode("shelf");
+				setNotchPinnedRef.current(true);
+			}),
+			listen<{ path: string; copied: number; total: number; state: "progress" | "done" | "error" }>(
+				"shelf-download",
+				(e) => {
+					const { path, copied, total, state } = e.payload;
+					const entry = shelfSavesRef.current[path];
+					if (!entry) return;
+					if (state === "progress") {
+						setShelfSaves((all) =>
+							all[path] ? { ...all, [path]: { ...all[path], fraction: total > 0 ? copied / total : 0 } } : all
+						);
+						return;
+					}
+					// Small files copy in an instant; let the ring be seen filling.
+					const wait = Math.max(0, 700 - (Date.now() - entry.started));
+					setShelfSaves((all) =>
+						all[path] ? { ...all, [path]: { ...all[path], fraction: state === "done" ? 1 : all[path].fraction } } : all
+					);
+					window.setTimeout(() => {
+						setShelfSaves((all) => (all[path] ? { ...all, [path]: { ...all[path], state } } : all));
+						window.setTimeout(() => dropShelfSave(path), 2200);
+					}, wait);
+				}
+			),
+			listen("phone-share-ping", () => {
+				phoneLastPingRef.current = Date.now();
+			}),
+			listen<{
+				id: number;
+				name: string;
+				received: number;
+				total: number;
+				state: "progress" | "done" | "error";
+				path: string | null;
+			}>("phone-share-upload", (e) => {
+				const u = e.payload;
+				if (u.state === "done" && u.path) {
+					const path = u.path;
+					setPhoneUploads((list) => list.filter((x) => x.id !== u.id));
+					addShelfItemsRef.current([path]);
+					setPhoneUploadDone((done) => new Set(done).add(path));
+					window.setTimeout(() => {
+						setPhoneUploadDone((done) => {
+							const next = new Set(done);
+							next.delete(path);
+							return next;
+						});
+					}, 2600);
+					return;
+				}
+				const state: "progress" | "error" = u.state === "error" ? "error" : "progress";
+				setPhoneUploads((list) => {
+					const entry = {
+						id: u.id,
+						name: u.name,
+						received: u.received,
+						total: u.total,
+						state
+					};
+					return list.some((x) => x.id === u.id)
+						? list.map((x) => (x.id === u.id ? entry : x))
+						: [entry, ...list];
+				});
+				if (state === "error") {
+					window.setTimeout(
+						() => setPhoneUploads((list) => list.filter((x) => x.id !== u.id)),
+						2600
+					);
+				} else if (bloomModeRef.current !== "shelf") {
+					setIsOpen(true);
+					setBloomMode("shelf");
+				}
+			}),
+			listen("phone-share-stopped", () => {
+				if (phoneShareActiveRef.current) markPhoneShareEndedRef.current();
+			})
+		];
+		// The page asks for its list every few seconds while it's open; once
+		// that stops (closed, or the phone locked), the notch is free to close.
+		const presence = window.setInterval(() => {
+			if (phoneLastPingRef.current && Date.now() - phoneLastPingRef.current > 12000) {
+				phoneLastPingRef.current = 0;
+				setPhoneConnected(false);
+				setNotchPinnedRef.current(false);
+			}
+		}, 2000);
+		return () => {
+			window.clearInterval(presence);
+			unlisteners.forEach((p) => p.then((fn) => fn()).catch(() => {}));
+		};
+	}, [windowLabel]);
+	// The files offered follow the shelf while sharing.
+	useEffect(() => {
+		if (!phoneShareActive) return;
+		invoke("phone_share_update", { files: shelfFilePaths(shelfItems) }).catch(() => {});
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [shelfItems, phoneShareActive]);
+
+	// Opens the shelf on the phone view, from the Command Center.
+	const openPhoneShare = () => {
+		setPhoneShareFrom("command-center");
+		setIsHovered(true);
+		setIsOpen(true);
+		setBloomMode("shelf");
+		// An ended share waits for "All done" on the shelf first.
+		if (!phoneShareEnded) startPhoneShare();
+	};
+
+	addShelfItemsRef.current = addShelfItems;
 
 	const addShelfText = (text: string) => {
 		const prev = shelfItemsRef.current;
@@ -1922,8 +2633,8 @@ function App() {
 		if (announcementShownRef.current === announcement.id) return;
 		announcementShownRef.current = announcement.id;
 		setBloomMode("announcement");
-		if (notchMode === "peek") triggerEventPeek(6000);
-	}, [announcement, announcementDismissed, notchMode, triggerEventPeek]);
+		if (peeksOnAlerts) triggerEventPeek(6000);
+	}, [announcement, announcementDismissed, peeksOnAlerts, triggerEventPeek]);
 
 	// Leave the announcement view once it is dismissed (or gone).
 	useEffect(() => {
@@ -2048,13 +2759,47 @@ function App() {
 	};
 
 	// Keep raw digits in the input; the clock adds the colon without moving the caret.
+	// A running timer pauses to be edited, like a microwave's door.
 	const beginTimerEdit = () => {
-		if (isTimerRunning || isEditingTimer) return;
+		if (isEditingTimer) return;
+		if (isTimerRunning) setIsTimerRunning(false);
 		if (isTimerFinished) resetTimer();
 		const base = timerSeconds > 0 ? timerSeconds : lastDurationSeconds;
 		setTimerEditDigits(timerSecondsToDigits(base));
 		timerEditActiveRef.current = true;
 		setIsEditingTimer(true);
+	};
+
+	// The wheel over the clock: a minute per notch, up or down, running or not.
+	const timerWheelAccum = useRef(0);
+	const nudgeTimer = (direction: 1 | -1) => {
+		if (isEditingTimer) {
+			const current = timerDigitsToSeconds(timerEditDigits) ?? 0;
+			const next = Math.min(MAX_TIMER_SECONDS, Math.max(0, current + direction * TIMER_WHEEL_STEP));
+			setTimerEditDigits(next > 0 ? timerSecondsToDigits(next) : "");
+			return;
+		}
+		const base = timerSeconds > 0 ? timerSeconds : isTimerFinished ? 0 : lastDurationSeconds;
+		const next = Math.min(MAX_TIMER_SECONDS, Math.max(0, base + direction * TIMER_WHEEL_STEP));
+		if (next === 0) {
+			resetTimer();
+			return;
+		}
+		setIsTimerFinished(false);
+		setTimerSeconds(next);
+		if (!isTimerRunning) {
+			setLastDurationSeconds(next);
+			localStorage.setItem("bloom-timer-last-duration", String(next));
+		}
+	};
+	const handleTimerWheel = (e: React.WheelEvent) => {
+		e.stopPropagation();
+		// Touchpads send many small deltas: a step per ~50px of scrolling.
+		timerWheelAccum.current += e.deltaY;
+		if (Math.abs(timerWheelAccum.current) < 50 && Math.abs(e.deltaY) < 50) return;
+		const direction = timerWheelAccum.current < 0 ? 1 : -1;
+		timerWheelAccum.current = 0;
+		nudgeTimer(direction);
 	};
 
 	const commitTimerEdit = (start: boolean) => {
@@ -2097,6 +2842,12 @@ function App() {
 	}, [isEditingTimer]);
 
 	const timerEditValid = timerDigitsToSeconds(timerEditDigits) !== null;
+	useEffect(() => {
+		if (!isTimerFinished) {
+			setTimerDoneSeen(false);
+			timerDoneStopPendingRef.current = false;
+		}
+	}, [isTimerFinished]);
 
 	const timerState: "idle" | "running" | "paused" | "finished" = isEditingTimer
 		? "idle"
@@ -2124,6 +2875,14 @@ function App() {
 					hour12: !timeFormat24h
 				})
 			: null;
+
+	// How much of the run has passed, for the ring around the timer: none while
+	// idle, all of it once finished.
+	const timerRingFraction = isTimerFinished
+		? 1
+		: timerSeconds > 0 && lastDurationSeconds > 0
+			? Math.min(1, Math.max(0, 1 - timerSeconds / lastDurationSeconds))
+			: 0;
 
 	// Split the display time into individual flip-clock digits. Keys are counted
 	// from the right so existing digits keep their identity when minutes grow
@@ -2159,10 +2918,10 @@ function App() {
 	useEffect(() => {
 		if (isTimerFinished && !prevTimerFinishedRef.current) {
 			if (settingsTimerSoundEnabled) playTimerChime();
-			if (notchMode === "peek") triggerEventPeek(6000);
+			if (peeksOnAlerts) triggerEventPeek(6000);
 		}
 		prevTimerFinishedRef.current = isTimerFinished;
-	}, [isTimerFinished, settingsTimerSoundEnabled, notchMode, triggerEventPeek]);
+	}, [isTimerFinished, settingsTimerSoundEnabled, peeksOnAlerts, triggerEventPeek]);
 
 	const lastTrackRef = useRef<string | null>(null);
 	const lastPlayingRef = useRef<boolean>(false);
@@ -2192,10 +2951,21 @@ function App() {
 		mediaInfo.has_media &&
 		musicActivityVisible;
 	const collapsedMode = musicActivity && !timerActive && !agentAlert ? "music" : "status";
+	// Tucked into the corner, nothing stays beside the (hidden) pill.
 	const showMusicBubble =
-		musicActivity && (timerActive || !!agentAlert) && !isOpen && isVisible && !isHidden;
+		musicActivity &&
+		(timerActive || !!agentAlert) &&
+		!isOpen &&
+		isVisible &&
+		!isHidden &&
+		dotPhase === "off";
 	const showShelfBubble =
-		shelfItems.length > 0 && !isOpen && isVisible && !isHidden && bloomMode !== "announcement";
+		shelfItems.length > 0 &&
+		!isOpen &&
+		isVisible &&
+		!isHidden &&
+		bloomMode !== "announcement" &&
+		dotPhase === "off";
 	restingModeRef.current = collapsedMode;
 	bloomModeRef.current = bloomMode;
 
@@ -2207,6 +2977,13 @@ function App() {
 		return NOTCH_PANELS.find(panelAvailable) ?? "command-center";
 	};
 
+	// Whether Connected devices was opened from the music player's
+	// headphones button, so its header offers a way back to the player.
+	const [devicesFromMusic, setDevicesFromMusic] = useState(false);
+	useEffect(() => {
+		if (bloomMode !== "devices") setDevicesFromMusic(false);
+	}, [bloomMode]);
+
 	// Expands the notch into a panel, or into an activity's own view.
 	const openNotch = (view: NotchPanel | "music" | "shelf") => {
 		if (bloomMode === "announcement") return;
@@ -2216,6 +2993,116 @@ function App() {
 		setIsOpen(true);
 		setBloomMode(view);
 	};
+
+	// The music player's headphones button: the Connected devices panel lists
+	// the audio outputs, or Sound settings if that panel is turned off.
+	const showAudioDevices = () => {
+		if (panelAvailable("devices")) {
+			setDevicesFromMusic(true);
+			openNotch("devices");
+		} else invoke("open_sound_settings").catch(() => {});
+	};
+
+	const enterDotMode = () => {
+		if (dotPhase !== "off") return;
+		cancelHoverRelease();
+		setIsOpen(false);
+		setIsHovered(false);
+		setIsNotchHovered(false);
+		localStorage.setItem("bloom-notch-dot", "true");
+		runDotPhases([["collapsing", 0]]);
+		dotLater(() => {
+			setDotPhase("toDot");
+			startBeam(notchCenterXRef.current, cornerXRef.current(cornerShownRef.current), BEAM_DURATION, () =>
+				setDotPhase("dot")
+			);
+		}, 280);
+	};
+
+	const exitDotMode = () => {
+		if (dotPhase !== "dot") return;
+		localStorage.setItem("bloom-notch-dot", "false");
+		runDotPhases([["fromDot", 0]]);
+		startBeam(cornerXRef.current(cornerShownRef.current), notchCenterXRef.current, BEAM_DURATION, () => {
+			setDotPhase("expanding");
+			dotLater(() => setDotPhase("off"), 260);
+		});
+	};
+
+	// Hovering the corner tab opens its notice; it closes only once the pointer
+	// is CORNER_RELEASE_MARGIN px away from the tab and the notice card.
+	const CORNER_RELEASE_MARGIN = 60;
+	const cornerReleaseCleanupRef = useRef<(() => void) | null>(null);
+	const cancelCornerRelease = () => {
+		cornerReleaseCleanupRef.current?.();
+		cornerReleaseCleanupRef.current = null;
+	};
+	const finishCornerHover = () => {
+		cancelCornerRelease();
+		setCornerHover(false);
+		setCornerNotice(null);
+		invoke("set_notch_hovered", { hovered: false }).catch(() => {});
+	};
+	const beginCornerRelease = () => {
+		cancelCornerRelease();
+		const onMove = (e: MouseEvent) => {
+			const boxes = [dotRef.current, cornerNoticeRef.current]
+				.filter((el): el is HTMLDivElement => el !== null)
+				.map((el) => el.getBoundingClientRect());
+			if (boxes.length === 0) return finishCornerHover();
+			const m = CORNER_RELEASE_MARGIN;
+			const inside = boxes.some(
+				(r) =>
+					e.clientX >= r.left - m &&
+					e.clientX <= r.right + m &&
+					e.clientY >= r.top - m &&
+					e.clientY <= r.bottom + m
+			);
+			if (!inside) finishCornerHover();
+		};
+		window.addEventListener("mousemove", onMove);
+		document.documentElement.addEventListener("mouseleave", finishCornerHover);
+		cornerReleaseCleanupRef.current = () => {
+			window.removeEventListener("mousemove", onMove);
+			document.documentElement.removeEventListener("mouseleave", finishCornerHover);
+		};
+	};
+
+	// Corner-mode notices. Each source reports only while tucked away; leaving
+	// the corner clears what's pending.
+	const notifyCorner = (text: string) => {
+		if (dotPhase !== "dot" || !text) return;
+		setCornerNotice({ id: Date.now(), text });
+	};
+	useEffect(() => {
+		if (dotPhase !== "dot" && dotPhase !== "moving") {
+			cancelCornerRelease();
+			setCornerNotice(null);
+			setCornerHover(false);
+		}
+	}, [dotPhase]);
+	const lastSongRef = useRef("");
+	useEffect(() => {
+		const song = mediaInfo.has_media && mediaInfo.title ? `${mediaInfo.title} — ${mediaInfo.artist}` : "";
+		if (song && lastSongRef.current && song !== lastSongRef.current) notifyCorner(`♪ ${song}`);
+		lastSongRef.current = song;
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [mediaInfo.title, mediaInfo.artist, mediaInfo.has_media]);
+	useEffect(() => {
+		if (!deviceAlert) return;
+		notifyCorner(
+			`${deviceAlert.name} · ${deviceAlert.connected ? t("notch.commandCenter.connected") : t("ui.app.disconnected")}`
+		);
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [deviceAlert?.runId]);
+	useEffect(() => {
+		if (showLowBatteryPulse) notifyCorner(t("notch.status.lowBattery"));
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [showLowBatteryPulse]);
+	useEffect(() => {
+		if (agentAlert) notifyCorner(`${AGENT_NAMES[agentAlert.agent]} · ${agentAlert.project}`);
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [agentAlert?.session, agentAlert?.kind]);
 
 	const rememberPanel = (panel: NotchPanel) => {
 		if (panel === lastPanel) return;
@@ -2235,6 +3122,7 @@ function App() {
 		// releaseNotchHover only touches refs and state setters.
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, []);
+	setNotchPinnedRef.current = setNotchPinned;
 
 	// In peek mode, briefly show the notch when a new track starts or playback
 	// resumes. The notch itself never switches views for media; the collapsed
@@ -2244,13 +3132,13 @@ function App() {
 		const justStartedPlaying = isPlaying && !lastPlayingRef.current;
 
 		// Peek notch on media events (play start or track change)
-		if (notchMode === "peek" && (isNewTrackWhilePlaying || justStartedPlaying)) {
+		if (peeksOnAlerts && (isNewTrackWhilePlaying || justStartedPlaying)) {
 			triggerEventPeek(3000);
 		}
 
 		lastTrackRef.current = mediaInfo.title;
 		lastPlayingRef.current = isPlaying;
-	}, [isPlaying, mediaInfo.title, notchMode, triggerEventPeek]);
+	}, [isPlaying, mediaInfo.title, peeksOnAlerts, triggerEventPeek]);
 
 	// Leave a panel that has just been turned off in Settings.
 	useEffect(() => {
@@ -2290,7 +3178,7 @@ function App() {
 		setDeviceAlert({ ...alert, runId: Date.now() });
 		setDeviceAlertOnScreen(true);
 		setBloomMode("device");
-		if (notchMode === "peek") triggerEventPeek(duration);
+		if (peeksOnAlerts) triggerEventPeek(duration);
 		if (deviceAlertTimerRef.current) clearTimeout(deviceAlertTimerRef.current);
 		deviceAlertTimerRef.current = setTimeout(() => {
 			const next = deviceAlertQueueRef.current.shift();
@@ -2765,6 +3653,92 @@ function App() {
 		},
 		[sendVolume, volume, isMuted]
 	);
+	// The music player's volume is the playing app's own (Spotify's in-app
+	// slider is its Windows mixer volume), not the system's. Found by matching
+	// the media source's executable to its audio sessions; with none found the
+	// player falls back to the system volume.
+	const [mediaAppVolume, setMediaAppVolume] = useState<{ pids: number[]; volume: number } | null>(
+		null
+	);
+	const mediaAppDraggingRef = useRef(false);
+	const mediaAppDragTimer = useRef<number | undefined>(undefined);
+	useEffect(() => {
+		if (!isOpen || bloomMode !== "music" || !mediaInfo.has_media) return;
+		let cancelled = false;
+		const refresh = async () => {
+			try {
+				const source = await invoke<string | null>("media_source_name");
+				const sessions = await invoke<
+					{ pid: number; name: string; process_path: string | null; volume: number; is_muted: boolean }[]
+				>("get_audio_sessions");
+				if (cancelled || mediaAppDraggingRef.current) return;
+				const stem = (path: string | null) =>
+					(path ?? "").split(/[\\/]/).pop()?.replace(/\.exe$/i, "").toLowerCase() ?? "";
+				const matches = source ? sessions.filter((s) => stem(s.process_path) === source) : [];
+				setMediaAppVolume(
+					matches.length > 0
+						? {
+								pids: matches.map((m) => m.pid),
+								volume: matches[0].is_muted ? 0 : matches[0].volume
+							}
+						: null
+				);
+			} catch {
+				if (!cancelled) setMediaAppVolume(null);
+			}
+		};
+		refresh();
+		const timer = window.setInterval(refresh, 1500);
+		return () => {
+			cancelled = true;
+			window.clearInterval(timer);
+		};
+	}, [isOpen, bloomMode, mediaInfo.has_media, mediaInfo.title]);
+	const sendMediaAppVolume = useTrailingThrottle((pids: number[], v: number) => {
+		pids.forEach((pid) => invoke("set_app_volume", { pid, volume: v }).catch(() => {}));
+	}, 60);
+	const musicVolume = mediaAppVolume ? mediaAppVolume.volume : displayVolume;
+	const handleMusicVolumeChange = (v: number) => {
+		const next = Math.min(1, Math.max(0, v));
+		if (!mediaAppVolume) {
+			handleVolumeChange(next);
+			return;
+		}
+		mediaAppDraggingRef.current = true;
+		window.clearTimeout(mediaAppDragTimer.current);
+		mediaAppDragTimer.current = window.setTimeout(() => {
+			mediaAppDraggingRef.current = false;
+		}, 600);
+		setMediaAppVolume({ ...mediaAppVolume, volume: next });
+		sendMediaAppVolume(mediaAppVolume.pids, next);
+	};
+	// The wheel over the player's volume bar: a small step per notch.
+	const musicWheelAccum = useRef(0);
+	const handleMusicVolumeWheel = (e: React.WheelEvent) => {
+		e.stopPropagation();
+		musicWheelAccum.current += e.deltaY;
+		if (Math.abs(musicWheelAccum.current) < 40 && Math.abs(e.deltaY) < 40) return;
+		const direction = musicWheelAccum.current < 0 ? 1 : -1;
+		musicWheelAccum.current = 0;
+		handleMusicVolumeChange(Math.round((musicVolume + direction * 0.04) * 100) / 100);
+	};
+
+	// The wheel over the Command Center's volume and brightness bars.
+	const ccWheelAccum = useRef(0);
+	const wheelDirection = (e: React.WheelEvent): 0 | 1 | -1 => {
+		e.stopPropagation();
+		ccWheelAccum.current += e.deltaY;
+		if (Math.abs(ccWheelAccum.current) < 40 && Math.abs(e.deltaY) < 40) return 0;
+		const direction = ccWheelAccum.current < 0 ? 1 : -1;
+		ccWheelAccum.current = 0;
+		return direction;
+	};
+	const handleVolumeWheel = (e: React.WheelEvent) => {
+		const direction = wheelDirection(e);
+		if (direction === 0) return;
+		handleVolumeChange(Math.min(1, Math.max(0, Math.round((displayVolume + direction * 0.04) * 100) / 100)));
+	};
+
 	const CommandVolumeIcon =
 		displayVolume === 0
 			? VolumeX
@@ -2822,6 +3796,9 @@ function App() {
 		(id: string, widget: HTMLElement) => {
 			if (statusTooltipTimerRef.current) clearTimeout(statusTooltipTimerRef.current);
 			statusTooltipTimerRef.current = setTimeout(() => {
+				// The widget moved or left (a panel switch, the notch opening)
+				// without a mouse leave: no card for it.
+				if (!widget.isConnected || !widget.matches(":hover")) return;
 				const pill = bloomRef.current?.getBoundingClientRect();
 				const own = widget.getBoundingClientRect();
 				// Client rects are zoomed by the notch scale; offsets are not.
@@ -2849,10 +3826,11 @@ function App() {
 	}, []);
 
 	// Widgets unmount when the notch collapses, without a mouse leave, and an
-	// open card is placed for the notch's shape when it opened.
+	// open card is placed for the notch's shape when it opened. Switching
+	// panels moves the widgets from under the card too.
 	useEffect(() => {
 		hideStatusTooltip();
-	}, [isHovered, isOpen, hideStatusTooltip]);
+	}, [isHovered, isOpen, bloomMode, hideStatusTooltip]);
 
 	// Both sides of the status strip get equal width around the centered
 	// clock, so the notch must fit the clock plus twice the wider side. Widget
@@ -2879,7 +3857,10 @@ function App() {
 
 	const refreshBatteryDetails = useCallback(() => {
 		invoke<BatteryDetails>("get_battery_details")
-			.then(setBatteryDetails)
+			.then((details) => {
+				setBatteryDetails(details);
+				setHasBattery(details.present);
+			})
 			.catch((err) => console.error("Failed to read battery details:", err));
 	}, []);
 
@@ -2897,6 +3878,11 @@ function App() {
 		invoke("set_brightness", { brightness: newVal }).catch(() => {});
 	}, 50);
 
+	const handleBrightnessWheel = (e: React.WheelEvent) => {
+		const direction = wheelDirection(e);
+		if (direction === 0) return;
+		handleBrightnessChange(Math.min(100, Math.max(0, currentBrightness + direction * 5)));
+	};
 	const handleBrightnessChange = useCallback(
 		(newVal: number) => {
 			if (currentBrightness > 0) previousBrightness.current = currentBrightness;
@@ -2937,7 +3923,7 @@ function App() {
 	const toggleDockModeSetting = useCallback(
 		async (e: React.MouseEvent) => {
 			e.stopPropagation();
-			const nextMode = dockMode === "fixed" ? "smart" : dockMode === "smart" ? "peek" : "fixed";
+			const nextMode = dockMode === "fixed" ? "smart" : "fixed";
 			setDockMode(nextMode);
 			localStorage.setItem("bloom-dock-mode", nextMode);
 			invoke("save_setting", { key: "bloom-dock-mode", value: nextMode }).catch(console.error);
@@ -2953,7 +3939,8 @@ function App() {
 	const toggleNotchModeSetting = useCallback(
 		async (e: React.MouseEvent) => {
 			e.stopPropagation();
-			const nextMode = notchMode === "fixed" ? "smart" : notchMode === "smart" ? "peek" : "fixed";
+			const order = ["fixed", "overlay", "smart"];
+			const nextMode = order[(order.indexOf(notchMode) + 1) % order.length];
 			setNotchMode(nextMode);
 			localStorage.setItem("bloom-notch-mode", nextMode);
 			invoke("save_setting", { key: "bloom-notch-mode", value: nextMode }).catch(console.error);
@@ -3060,6 +4047,9 @@ function App() {
 					</>
 				);
 			case "battery":
+				if (hasBattery === false) {
+					return statusWidget("battery", t("ui.batteryTooltip.noBattery"), <PlugIcon />);
+				}
 				return statusWidget(
 					"battery",
 					batteryTooltip(
@@ -3139,6 +4129,28 @@ function App() {
 		(!musicActivityVisible || !settingsMusicCompactNotch);
 	const showCompactMusicIcons = isMusicMode || showMusicOnStatusHover;
 
+	// Alice's face sits left of the collapsed clock while the notch just shows
+	// the time, and only while she's home (not hosting Settings or riding along
+	// with a volume or brightness bar).
+	const showNotchFace = aliceHome === "notch" && !showCompactMusicIcons && timerSeconds <= 0 && !isTimerFinished;
+	const notchAlice = (key: string, width = NOTCH_FACE_WIDTH) => (
+		<AnimatePresence custom={aliceHome}>
+			{aliceHome === "notch" && (
+				<motion.span
+					key={key}
+					className="notch-alice-slot"
+					variants={ALICE_VARIANTS}
+					custom={aliceHome}
+					initial="away"
+					animate="here"
+					exit="leave"
+				>
+					<AliceFace width={width} />
+				</motion.span>
+			)}
+		</AnimatePresence>
+	);
+
 	// The 24-hour clock is ~16px narrower than the 12-hour one.
 	const clock24hTrim = timeFormat24h ? 16 : 0;
 
@@ -3160,9 +4172,10 @@ function App() {
 			return Math.max(Math.min(200 + totalWidgets * 50, 380) - clock24hTrim, statusFitWidth);
 		}
 		if (isMusicMode && isOpen) return mediaLayout === "compact" ? 300 : 340;
+		if (gameToast && !isOpen) return 236;
 		if ((showPowerPulse || showLowBatteryPulse || showUpdatePulse) && !isHovered) return 200;
 
-		let w = 140 - clock24hTrim;
+		let w = 140 - clock24hTrim + (showNotchFace ? NOTCH_FACE_ROOM : 0);
 		if (isMusicMode) {
 			if (settingsVisualizerEnabled && isPlaying) w += 30;
 			if (settingsAlbumArtEnabled) w += 30;
@@ -3189,8 +4202,10 @@ function App() {
 		// hover during an OS drag) and is sized to exactly one row of tiles,
 		// plus room for the scrollbar once the tiles overflow it.
 		if (bloomMode === "shelf") {
-			if (shelfItems.length === 0) return 130;
-			return shelfOverflowing ? 190 : 176;
+			if (phoneShareView) return 176;
+			// The phone buttons take a row of their own above the tiles.
+			if (shelfItems.length === 0 && phoneUploads.length === 0) return 160;
+			return shelfOverflowing ? 220 : 206;
 		}
 		if (bloomMode === "command-center") return isOpen ? 230 : 36;
 		if (bloomMode === "devices") {
@@ -3200,7 +4215,7 @@ function App() {
 		if (bloomMode === "status") return 36;
 		if (isMusicMode && isOpen) {
 			const hasProgressBar = (mediaInfo.duration_ms ?? 0) > 0;
-			let h = mediaLayout === "compact" ? (hasProgressBar ? 132 : 116) : 120;
+			let h = (mediaLayout === "compact" ? (hasProgressBar ? 132 : 116) : 120) + MUSIC_ALICE_ROW;
 			if (mediaLayout === "compact") {
 				if (compactVolumeExpanded) h += 36;
 			}
@@ -3234,14 +4249,87 @@ function App() {
 				? 39.1
 				: 30.6;
 	const pillTargetHeight = !isReady ? 34 : getDynamicHeight();
-	// Shadow and the edge flares beside the pill.
+	// The ambient glow shows the album art inside the pill only; tint the
+	// notch's own colour to match so the flares beside it aren't left dark.
+	const ambientTinted =
+		!!albumTint &&
+		isMusicMode &&
+		settingsAmbienceEnabled &&
+		!saverActive &&
+		!!albumArtUrl &&
+		isOpen &&
+		!isCalendarMode;
+
+	// Shadow and the edge flares beside the pill. While the pointer is on the
+	// notch, the region also covers the leave margin (HOVER_RELEASE_MARGIN):
+	// outside the region Windows never delivers the pointer to the webview, so
+	// without this the margin could not be measured and the panel would still
+	// close the instant the pointer crossed its edge.
+	// Dot mode overrides: the pill gathers into a glowing orb at its centre,
+	// which bursts into the light while it travels and the tab shows.
+	const dotActive = dotPhase !== "off";
+	const pillShrunk = dotPhase === "collapsing" || dotPhase === "expanding";
+	// The light lands on the corner tab, a CORNER_TAB_WIDTH sliver at the
+	// screen's top corner (like the dock's "Show desktop" strip, mirrored).
+	const CORNER_TAB_WIDTH = 10;
+	const CORNER_TAB_HEIGHT = 34;
+	// Going into the corner the notch gathers into a small glowing orb just
+	// under the edge, which bursts into the light; coming back, the light
+	// lands as that orb and the notch grows out of it.
+	const effPillY = dotActive ? pillTargetY + ORB_DROP : pillTargetY;
+	const effPillWidth = dotActive ? ORB_SIZE : pillTargetWidth;
+	const effPillHeight = dotActive ? ORB_SIZE : pillTargetHeight;
+	// The light's colour: the album's while music plays, else a dimmer white.
+	const dotPlaying = mediaInfo.is_playing && !!albumTint;
+	const dotGlow = dotPlaying && albumTint ? albumTint : "rgb(240 240 240)";
+	const dotGlowIntensity = dotPlaying ? 1 : 0.6;
+	const notchCenterX = window.innerWidth / scale / 2;
+	// The light that runs along the top edge between the notch and the dot (see
+	// EdgeBeam). While it travels the region covers its path with room for its
+	// glow, so nothing of it is clipped.
+	const cornerRight = cornerShown === "right";
+	const screenCssWidth = window.innerWidth / scale;
+	const cornerX = (side: "left" | "right") =>
+		side === "right" ? screenCssWidth - CORNER_TAB_WIDTH / 2 : CORNER_TAB_WIDTH / 2;
+	cornerXRef.current = cornerX;
+	notchCenterXRef.current = notchCenterX;
+	dotRegionRef.current =
+		dotPhase === "moving"
+			? { x: 0, y: 0, width: window.innerWidth, height: 56 * scale }
+			: dotPhase === "toDot" || dotPhase === "fromDot"
+			? cornerRight
+				? {
+						x: (notchCenterX - 70) * scale,
+						y: 0,
+						width: (screenCssWidth - notchCenterX + 70) * scale,
+						height: 56 * scale
+					}
+				: {
+						x: 0,
+						y: 0,
+						width: (notchCenterX + 70) * scale,
+						height: 56 * scale
+					}
+			: null;
+
+	const cornerHoverWidth = (16 + 300 + CORNER_RELEASE_MARGIN) * scale;
+	cornerHoverRegionRef.current =
+		dotPhase === "dot" && cornerHover
+			? {
+					x: cornerRight ? window.innerWidth - cornerHoverWidth : 0,
+					y: 0,
+					width: cornerHoverWidth,
+					height: (40 + CORNER_RELEASE_MARGIN) * scale
+				}
+			: null;
+
 	pillTargetRef.current = notchPillBox(
 		window.innerWidth,
 		scale,
-		pillTargetY,
-		pillTargetWidth,
-		pillTargetHeight,
-		24
+		effPillY,
+		effPillWidth,
+		effPillHeight,
+		isNotchHovered || isHovered ? Math.max(24, (HOVER_RELEASE_MARGIN + 8) / Math.min(scale, 1)) : 24
 	);
 
 	// Clip the notch window to what it draws (see window_region.rs): outside
@@ -3252,7 +4340,11 @@ function App() {
 	});
 
 	return (
-		<div className="screen" style={{ overflow: "hidden" }}>
+		<div
+			className="screen"
+			data-notch-alpha="custom"
+			style={{ overflow: "hidden", "--notch-alpha": transparencyAlpha(notchTransparency) } as any}
+		>
 			{/* Screen Corners (Top) */}
 			<AnimatePresence>
 				{isVisible && settingsCornersEnabled && (
@@ -3283,11 +4375,149 @@ function App() {
 				}}
 			>
 				<DeviceArtDefs />
+				{/* Dot mode: a light runs along the top edge, from the shrunken notch
+				    to the dot (or back), with a short fading tail behind it. */}
+				{beam && (
+					<EdgeBeam
+						key={`edge-beam-${beam.id}`}
+						fromX={beam.from}
+						toX={beam.to}
+						color={dotGlow}
+						intensity={dotGlowIntensity}
+						scale={scale}
+						duration={beam.duration}
+						onArrive={() => arriveBeam(beam.id)}
+						onDone={() => setBeam((b) => (b && b.id === beam.id ? null : b))}
+					/>
+				)}
+				<AnimatePresence>
+					{dotPhase === "dot" && isVisible && (
+						<motion.div
+							key="notch-corner-tab"
+							ref={dotRef}
+							className={`notch-corner-tab ${cornerNotice ? "has-notice" : ""} ${isTimerFinished ? `timer-done ${timerDoneSeen ? "seen" : ""}` : ""} ${cornerRight ? "corner-right" : ""}`}
+							onAnimationIteration={(e) => {
+								// Each pulse ends on its dimmest point.
+								if (e.animationName === "notch-corner-tab-timer" && timerDoneStopPendingRef.current) {
+									timerDoneStopPendingRef.current = false;
+									setTimerDoneSeen(true);
+								}
+							}}
+							onMouseEnter={() => {
+								if (isTimerFinished) timerDoneStopPendingRef.current = true;
+								// Only a pending notice opens on hover; with none, the tab
+								// is just a target and play/pause stays beside it.
+								if (!cornerNotice) return;
+								cancelCornerRelease();
+								setCornerHover(true);
+								// Widens the backend's interactive band around the
+								// corner, like the notch's own hover margin.
+								invoke("set_notch_hovered", { hovered: true }).catch(() => {});
+							}}
+							onMouseLeave={() => {
+								if (cornerHover) beginCornerRelease();
+							}}
+							role="button"
+							aria-label={t("ui.app.restoreNotch")}
+							style={
+								{
+									width: CORNER_TAB_WIDTH,
+									height: CORNER_TAB_HEIGHT,
+									"--orb-color": dotGlow
+								} as any
+							}
+							initial={{ opacity: 0 }}
+							animate={{ opacity: 1 }}
+							exit={{ opacity: 0, transition: { duration: 0.18 } }}
+							transition={{ duration: 0.2 }}
+							onClick={(e) => {
+								e.stopPropagation();
+								exitDotMode();
+							}}
+						/>
+					)}
+				</AnimatePresence>
+				{/* The latest notice while tucked away, shown on hovering the tab. */}
+				<AnimatePresence>
+					{dotPhase === "dot" && cornerHover && cornerNotice && (
+						<motion.div
+							key="corner-notice-card"
+							ref={cornerNoticeRef}
+							className={`notch-corner-notice ${cornerRight ? "corner-right" : ""}`}
+							style={{ "--orb-color": dotGlow } as any}
+							initial={{ opacity: 0, x: cornerRight ? 6 : -6 }}
+							animate={{ opacity: 1, x: 0 }}
+							exit={{ opacity: 0, x: cornerRight ? 6 : -6 }}
+							transition={{ duration: 0.15 }}
+						>
+							{cornerNotice.text}
+						</motion.div>
+					)}
+				</AnimatePresence>
+				{/* A running timer while tucked away: shown on coming near the corner,
+				    unless a notice is waiting (that shows first, on the tab). */}
+				<AnimatePresence>
+					{dotPhase === "dot" && isVisible && timerActive && cornerNear && !cornerNotice && (
+						<motion.div
+							key="corner-timer"
+							ref={cornerTimerRef}
+							className={`notch-corner-timer ${cornerRight ? "corner-right" : ""} ${
+								mediaInfo.has_media ? "beside-play" : ""
+							} state-${timerState}`}
+							style={{ "--orb-color": dotGlow } as any}
+							initial={{ opacity: 0, x: cornerRight ? 6 : -6 }}
+							animate={{ opacity: 1, x: 0 }}
+							exit={{ opacity: 0, x: cornerRight ? 6 : -6 }}
+							transition={{ duration: 0.15 }}
+						>
+							<span className="notch-corner-timer-dot" />
+							{isTimerFinished ? t("ui.app.timerDone") : formatTimerTime(timerSeconds)}
+						</motion.div>
+					)}
+				</AnimatePresence>
+				{/* Play/pause, the one control kept while music plays and the notch
+				    is tucked away. */}
+				<AnimatePresence>
+					{dotPhase === "dot" &&
+						isVisible &&
+						mediaInfo.has_media &&
+						cornerNear &&
+						!(cornerHover && cornerNotice) && (
+						<motion.button
+							key="corner-play"
+							ref={cornerPlayRef}
+							type="button"
+							className={`notch-corner-play ${cornerRight ? "corner-right" : ""}`}
+							style={{ "--orb-color": dotGlow } as any}
+							aria-label={isPlaying ? t("ui.app.pauseMusic") : t("ui.app.resumeMusic")}
+							title={isPlaying ? t("ui.app.pauseMusic") : t("ui.app.resumeMusic")}
+							initial={{ opacity: 0, scale: 0.7 }}
+							animate={{ opacity: 1, scale: 1 }}
+							exit={{ opacity: 0, scale: 0.7 }}
+							whileTap={{ scale: 0.88 }}
+							transition={{ duration: 0.18 }}
+							onClick={(e) => {
+								e.stopPropagation();
+								void togglePlayPause();
+							}}
+						>
+							{isPlaying ? (
+								<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+									<rect x="1.5" y="1" width="2.4" height="8" rx="0.8" fill="currentColor" />
+									<rect x="6.1" y="1" width="2.4" height="8" rx="0.8" fill="currentColor" />
+								</svg>
+							) : (
+								<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+									<path d="M2.5 1.2v7.6a.6.6 0 0 0 .9.5l6-3.8a.6.6 0 0 0 0-1L3.4.7a.6.6 0 0 0-.9.5z" fill="currentColor" />
+								</svg>
+							)}
+						</motion.button>
+					)}
+				</AnimatePresence>
 				<motion.div
 					ref={bloomRef}
-					className={`bloom ${isHovered && !agentAlert ? "expanded" : ""} ${isImpacted ? "is-impacted" : ""} ${isDragHovering ? "drag-hover" : ""}`}
+					className={`bloom ${isHovered && !agentAlert && !dotActive ? "expanded" : ""} ${isImpacted && !dotActive ? "is-impacted" : ""} ${isDragHovering ? "drag-hover" : ""} ${ambientTinted && !dotActive ? "ambient-tinted" : ""} ${ambientTinted && albumTintLight && !dotActive ? "light-mode tint-light" : ""} ${dotActive ? "dotting" : ""} ${dotActive && pillShrunk ? "orb" : ""}`}
 					onMouseEnter={() => setIsNotchHovered(true)}
-					onMouseLeave={() => setIsNotchHovered(false)}
 					onWheel={handleWheel}
 					initial={{
 						y: 250,
@@ -3302,31 +4532,42 @@ function App() {
 						opacity: 0
 					}}
 					animate={{
-						y: pillTargetY,
-						width: pillTargetWidth,
-						height: pillTargetHeight,
-						opacity: isVisible ? 1 : 0,
-						scaleX: 1,
-						scaleY: 1,
-						borderTopLeftRadius: isImpacted ? 0 : 18,
-						borderTopRightRadius: isImpacted ? 0 : 18,
-						borderBottomLeftRadius: isCalendarMode ? 28 : 18,
-						borderBottomRightRadius: isCalendarMode ? 28 : 18,
+						y: effPillY,
+						width: effPillWidth,
+						height: effPillHeight,
+						opacity: isVisible && (!dotActive || pillShrunk) ? 1 : 0,
+						// The orb swells as it turns into light, and lands small.
+						scaleX: dotActive && !pillShrunk ? 1.7 : 1,
+						scaleY: dotActive && !pillShrunk ? 1.7 : 1,
+						borderTopLeftRadius: dotActive ? ORB_SIZE / 2 : isImpacted ? 0 : 18,
+						borderTopRightRadius: dotActive ? ORB_SIZE / 2 : isImpacted ? 0 : 18,
+						// Attached to the top and closed, it's a tab with tighter corners.
+						borderBottomLeftRadius: dotActive ? ORB_SIZE / 2 : isCalendarMode ? 28 : isImpacted && !isOpen ? 12 : 18,
+						borderBottomRightRadius: dotActive ? ORB_SIZE / 2 : isCalendarMode ? 28 : isImpacted && !isOpen ? 12 : 18,
 						filter: isVisible ? "blur(0px)" : "blur(8px)",
-						pointerEvents: isVisible ? "auto" : "none"
+						pointerEvents: isVisible && !dotActive ? "auto" : "none"
 					}}
 					onClick={(e) => {
 						e.stopPropagation();
 						if (!isOpen) openNotch(openingPanel());
 					}}
 					onHoverStart={() => {
+						if (dotActive) return;
+						cancelHoverRelease();
 						releaseDeferredRef.current = false;
 						if (!agentAlert) setIsHovered(true);
 						// Hovering the shelf cancels its post-drop auto-close.
 						if (bloomMode === "shelf") clearShelfCollapse();
 					}}
-					onHoverEnd={releaseNotchHover}
-					style={{ originY: 0 }}
+					onHoverEnd={beginHoverRelease}
+					style={
+						{
+							originY: 0,
+							"--album-tint": ambientTinted ? albumTint : undefined,
+							"--orb-color": dotGlow
+							// CSS custom properties aren't part of motion's style type.
+						} as any
+					}
 					transition={{
 						width: { type: "spring", stiffness: 400, damping: 31 },
 						height: { type: "spring", stiffness: 450, damping: 29 },
@@ -3341,12 +4582,12 @@ function App() {
 				>
 					<EdgeSurface
 						edge="top"
-						flares={isImpacted}
-						reflective={edgeShineEnabled}
+						flares={isImpacted && !dotActive}
+						reflective={edgeShineEnabled && !dotActive && !saverActive}
 						resolutionScale={scale}
 					/>
 					<AnimatePresence>
-						{isMusicMode && settingsAmbienceEnabled && albumArtUrl && isOpen && !isCalendarMode && (
+						{isMusicMode && settingsAmbienceEnabled && !saverActive && albumArtUrl && isOpen && !isCalendarMode && (
 							<motion.div
 								className="notch-ambient-glow"
 								initial={{ opacity: 0 }}
@@ -3398,23 +4639,27 @@ function App() {
 											exit={{ opacity: 0, scale: 0.98, transition: { duration: 0.1 } }}
 											transition={{ type: "spring", stiffness: 500, damping: 30 }}
 										>
+											{/* Option C: Alice's face crowns the open player. */}
+											<div className="music-alice-row">{notchAlice("music", MUSIC_FACE_WIDTH)}</div>
 											{mediaLayout === "compact" ? (
 												<CompactMediaPlayer
 													mediaInfo={mediaInfo}
 													albumArtUrl={albumArtUrl}
 													albumArtKey={albumArtKey}
 													isPlaying={isPlaying}
-													volume={displayVolume}
+													volume={musicVolume}
 													volumeExpanded={compactVolumeExpanded}
 													onVolumeExpandedChange={setCompactVolumeExpanded}
 													onTogglePlayPause={togglePlayPause}
-													onVolumeChange={handleVolumeChange}
+													onVolumeChange={handleMusicVolumeChange}
+													onVolumeWheel={handleMusicVolumeWheel}
 													prevFront={prevFront}
 													prevBack={prevBack}
 													nextFront={nextFront}
 													nextBack={nextBack}
 													onAnimatePrev={animatePrev}
 													onAnimateNext={animateNext}
+													onAudioOutputClick={showAudioDevices}
 													onLayoutChange={(layout) => {
 														setMediaLayout(layout);
 														localStorage.setItem("bloom-media-layout", layout);
@@ -3488,13 +4733,13 @@ function App() {
 															</div>
 															<div className="header-visualizer-wrap">
 																<div className="header-visualizer">
-																	<Visualizer isPlaying={isPlaying} bars={5} height={18} />
+																	<Visualizer isPlaying={isPlaying && !saverActive} bars={5} height={18} />
 																</div>
 																<motion.button
 																	className="classic-audio-output-btn"
 																	onClick={(e) => {
 																		e.stopPropagation();
-																		invoke("open_sound_settings").catch(() => {});
+																		showAudioDevices();
 																	}}
 																	whileTap={{ scale: 0.9 }}
 																	title={t("notch.music.audioOutput")}
@@ -3624,7 +4869,7 @@ function App() {
 															</motion.button>
 														</div>
 
-														<div className="volume-slider-container">
+														<div className="volume-slider-container" onWheel={handleMusicVolumeWheel}>
 															<VolumeLowIcon size={12} style={{ opacity: 0.5 }} />
 															<div className="slider-track-premium">
 																<input
@@ -3633,15 +4878,15 @@ function App() {
 																	max="1"
 																	step="0.01"
 																	aria-label={t("notch.music.volume")}
-																	value={displayVolume}
-																	onChange={(e) => handleVolumeChange(parseFloat(e.target.value))}
+																	value={musicVolume}
+																	onChange={(e) => handleMusicVolumeChange(parseFloat(e.target.value))}
 																	onPointerDown={(e) => e.stopPropagation()}
 																	onClick={(e) => e.stopPropagation()}
 																	className="premium-slider"
 																/>
 																<div
 																	className="slider-progress-fill"
-																	style={{ width: `${displayVolume * 100}%` }}
+																	style={{ width: `${musicVolume * 100}%` }}
 																/>
 															</div>
 															<VolumeHighIcon size={14} style={{ opacity: 0.5 }} />
@@ -3671,7 +4916,28 @@ function App() {
 												}
 											>
 												<AnimatePresence mode="wait">
-													{!agentAlert && !agentAlertOnScreen && (showPowerPulse || showLowBatteryPulse || showUpdatePulse) &&
+													{gameToast && !agentAlert && !agentAlertOnScreen ? (
+														<motion.div
+															key={`game-toast-${gameToast.id}`}
+															initial={{ opacity: 0, scale: 0.9, filter: "blur(6px)" }}
+															animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
+															exit={{ opacity: 0, scale: 1.04, filter: "blur(6px)" }}
+															transition={{ type: "spring", stiffness: 420, damping: 30 }}
+															className={`power-pulse-content game-toast ${gameToast.on ? "on" : "off"}`}
+														>
+															<motion.span
+																className="game-toast-icon"
+																initial={{ scale: 0.3, rotate: gameToast.on ? -25 : 25 }}
+																animate={{ scale: 1, rotate: 0 }}
+																transition={{ type: "spring", stiffness: 520, damping: 14, delay: 0.05 }}
+															>
+																<Gamepad2 size={16} strokeWidth={2} />
+															</motion.span>
+															<span className="label game-toast-label">
+																{gameToast.on ? t("ui.gameTab.toastOn") : t("ui.gameTab.toastOff")}
+															</span>
+														</motion.div>
+													) : !agentAlert && !agentAlertOnScreen && (showPowerPulse || showLowBatteryPulse || showUpdatePulse) &&
 													!isHovered ? (
 														showUpdatePulse ? (
 															<motion.div
@@ -3732,7 +4998,7 @@ function App() {
 																				animate={{ scale: 1, opacity: 1 }}
 																				exit={{ scale: 0.8, opacity: 0 }}
 																			>
-																				<Visualizer isPlaying={isPlaying} />
+																				<Visualizer isPlaying={isPlaying && !saverActive} />
 																			</motion.div>
 																		)}
 																	</AnimatePresence>
@@ -3754,7 +5020,20 @@ function App() {
 															</div>
 
 															{/* Center - Time (always visible) */}
-															<div className="time-center" ref={timeCenterRef}>
+															<div
+																className="time-center"
+																ref={timeCenterRef}
+																// The wheel button (middle click) tucks the notch away.
+																onMouseDown={(e) => {
+																	if (e.button !== 1) return;
+																	e.preventDefault();
+																	e.stopPropagation();
+																	enterDotMode();
+																}}
+																onAuxClick={(e) => {
+																	if (e.button === 1) e.preventDefault();
+																}}
+															>
 																<AnimatePresence>
 																	{showPanelArrows && (
 																		<motion.button
@@ -3775,6 +5054,10 @@ function App() {
 																		</motion.button>
 																	)}
 																</AnimatePresence>
+																{!showCompactMusicIcons &&
+																	timerSeconds <= 0 &&
+																	!isTimerFinished &&
+																	notchAlice("clock")}
 																<div className="time-flip-container" onClick={toggleCalendarMode}>
 																	<AnimatePresence initial={false}>
 																		{timerSeconds > 0 || isTimerFinished ? (
@@ -3907,7 +5190,10 @@ function App() {
 																	</AnimatePresence>
 																) : !showCompactMusicIcons &&
 																  isHovered &&
-																  statusWidgets.right.length > 0 ? (
+																  (statusWidgets.right.length > 0 ||
+																		(mediaInfo.has_media &&
+																			bloomMode !== "music" &&
+																			!(bloomMode === "devices" && devicesFromMusic))) ? (
 																	<motion.div
 																		key="right-widgets"
 																		ref={rightWidgetsRef}
@@ -3917,6 +5203,50 @@ function App() {
 																		exit={{ opacity: 0 }}
 																		transition={{ duration: 0.2 }}
 																	>
+																		{/* Music is playing: a note to jump to the player. */}
+																		{/* Not when Connected devices was opened from the
+																		    player: its back button already goes there. */}
+																		{mediaInfo.has_media &&
+																			bloomMode !== "music" &&
+																			!(bloomMode === "devices" && devicesFromMusic) && (
+																			<button
+																				type="button"
+																				className="passive-feature status-music-btn"
+																				aria-label={t("ui.app.openMusic")}
+																				onMouseEnter={(e) =>
+																					showStatusTooltip("music-shortcut", e.currentTarget)
+																				}
+																				onMouseLeave={hideStatusTooltip}
+																				onClick={(e) => {
+																					e.stopPropagation();
+																					hideStatusTooltip();
+																					openNotch("music");
+																				}}
+																			>
+																				<Music size={12} strokeWidth={2.2} />
+																				<AnimatePresence>
+																					{statusTooltip?.id === "music-shortcut" &&
+																						(() => {
+																							const placed = statusTooltipMotion(
+																								statusTooltip.side,
+																								statusTooltip.offset
+																							);
+																							return (
+																								<motion.div
+																									className="status-tooltip"
+																									style={placed.style}
+																									initial={placed.hidden}
+																									animate={placed.shown}
+																									exit={placed.hidden}
+																									transition={{ duration: 0.15 }}
+																								>
+																									{t("ui.app.openMusic")}
+																								</motion.div>
+																							);
+																						})()}
+																				</AnimatePresence>
+																			</button>
+																		)}
 																		{statusWidgets.right.map(renderStatusWidget)}
 																	</motion.div>
 																) : null}
@@ -3985,6 +5315,11 @@ function App() {
 												buds={budsById}
 												lowThreshold={lowBatteryThreshold}
 												onContentHeight={setDevicesContentHeight}
+												onBack={
+													devicesFromMusic && mediaInfo.has_media
+														? () => openNotch("music")
+														: undefined
+												}
 											/>
 										</motion.div>
 									)}
@@ -4047,8 +5382,7 @@ function App() {
 													onClick={toggleDockModeSetting}
 													title={t("notch.commandCenter.cycleDockMode", {
 														fixed: t("common.behavior.fixed"),
-														smart: t("common.behavior.smart"),
-														peek: t("common.behavior.peek")
+														smart: t("common.behavior.smart")
 													})}
 												>
 													<div className="cc-pill-icon-wrapper">
@@ -4061,9 +5395,7 @@ function App() {
 														<span className="cc-pill-status">
 															{dockMode === "fixed"
 																? t("common.behavior.fixed")
-																: dockMode === "smart"
-																	? t("common.behavior.smart")
-																	: t("common.behavior.peek")}
+																: t("common.behavior.smart")}
 														</span>
 													</div>
 												</div>
@@ -4110,12 +5442,12 @@ function App() {
 
 												{/* Notch Mode Pill */}
 												<div
-													className={`cc-pill-tile ${notchMode === "fixed" ? "active" : ""}`}
+													className={`cc-pill-tile ${notchMode === "fixed" || notchMode === "overlay" ? "active" : ""}`}
 													onClick={toggleNotchModeSetting}
 													title={t("notch.commandCenter.cycleNotchMode", {
-														fixed: t("common.behavior.fixed"),
-														smart: t("common.behavior.smart"),
-														peek: t("common.behavior.peek")
+														fixed: t("settings.notch.modeFixed"),
+														overlay: t("settings.notch.modeOverlay"),
+														smart: t("settings.notch.modeSmart")
 													})}
 												>
 													<div className="cc-pill-icon-wrapper">
@@ -4127,10 +5459,10 @@ function App() {
 														</span>
 														<span className="cc-pill-status">
 															{notchMode === "fixed"
-																? t("common.behavior.fixed")
-																: notchMode === "smart"
-																	? t("common.behavior.smart")
-																	: t("common.behavior.peek")}
+																? t("settings.notch.modeFixed")
+																: notchMode === "overlay"
+																	? t("settings.notch.modeOverlay")
+																	: t("settings.notch.modeSmart")}
 														</span>
 													</div>
 												</div>
@@ -4185,6 +5517,16 @@ function App() {
 													<BellIcon />
 												</button>
 												<button
+													className={`cc-circular-btn ${phoneShareActive ? "active" : ""}`}
+													onClick={(e) => {
+														e.stopPropagation();
+														openPhoneShare();
+													}}
+													title={t("ui.phoneShare.title")}
+												>
+													<Smartphone size={15} strokeWidth={2} />
+												</button>
+												<button
 													className="cc-circular-btn"
 													onClick={(e) => {
 														e.stopPropagation();
@@ -4209,7 +5551,7 @@ function App() {
 											{/* Classic Sliders Area */}
 											<div className="cc-classic-sliders-area">
 												{/* Volume Slider */}
-												<div className="cc-classic-slider-row">
+												<div className="cc-classic-slider-row" onWheel={handleVolumeWheel}>
 													<div className="cc-classic-slider-label">
 														<button
 															type="button"
@@ -4255,7 +5597,7 @@ function App() {
 												</div>
 
 												{/* Brightness Slider */}
-												<div className="cc-classic-slider-row">
+												<div className="cc-classic-slider-row" onWheel={handleBrightnessWheel}>
 													<div className="cc-classic-slider-label">
 														<button
 															type="button"
@@ -4433,6 +5775,7 @@ function App() {
 											<div className="timer-column">
 												<div className={`timer-section-new state-${timerState}`}>
 													<div className="timer-main">
+														<TimerRing fraction={timerRingFraction} />
 														<div className="timer-status">
 															{isEditingTimer
 																? t("ui.app.typeToSetDuration")
@@ -4452,11 +5795,18 @@ function App() {
 															<div
 																className={`timer-clock ${isEditingTimer && !timerEditValid ? "invalid" : ""}`}
 																onClick={beginTimerEdit}
-																title={
-																	isTimerRunning
-																		? undefined
-																		: t("notch.calendar.clickToSetDuration")
-																}
+																onWheel={handleTimerWheel}
+																// While typing, a click or drag on the numbers keeps
+																// the typing going (and selects it all, so Backspace
+																// clears it) instead of ending it.
+																onMouseDown={(e) => {
+																	if (!isEditingTimer) return;
+																	e.preventDefault();
+																	timerInputRef.current?.focus();
+																	timerInputRef.current?.select();
+																}}
+																onDragStart={(e) => e.preventDefault()}
+																title={t("ui.app.timerClockHint")}
 															>
 																{minuteDigitItems.map(({ digit, key }) => (
 																	<RollDigit key={key} value={digit} compact={clockCompact} />
@@ -4476,12 +5826,12 @@ function App() {
 																	aria-label={t(
 																		"ui.app.setTimerDurationAsMinutesAndSecondsForExample1230"
 																	)}
-																	maxLength={5}
+																	maxLength={4}
 																	aria-invalid={!timerEditValid}
 																	value={timerEditDigits}
 																	onChange={(e) =>
 																		setTimerEditDigits(
-																			e.target.value.replace(/\D/g, "").slice(0, 5)
+																			e.target.value.replace(/\D/g, "").slice(0, 4)
 																		)
 																	}
 																	onKeyDown={(e) => {
@@ -4492,7 +5842,7 @@ function App() {
 																		}
 																	}}
 																	onBlur={() => commitTimerEdit(false)}
-																	onWheel={(e) => e.stopPropagation()}
+																	onWheel={handleTimerWheel}
 																/>
 															)}
 														</div>
@@ -4553,7 +5903,72 @@ function App() {
 											transition={{ type: "spring", stiffness: 400, damping: 30 }}
 										>
 											{shelfNotice && <div className="shelf-notice">{shelfNotice}</div>}
-											{shelfItems.length === 0 ? (
+											{!phoneShareView &&
+												(phoneShareEnded ? (
+													<div className="shelf-phone-actions sharing">
+														<span className="shelf-phone-ended">{t("ui.phoneShare.ended")}</span>
+														<button
+															className="shelf-phone-btn done"
+															onClick={(e) => {
+																e.stopPropagation();
+																finishPhoneShare();
+															}}
+														>
+															<Check size={11} strokeWidth={2.8} />
+															{t("ui.phoneShare.allDone")}
+														</button>
+													</div>
+												) : phoneShareActive ? (
+													// Sharing: back to the code, or end it.
+													<div className="shelf-phone-actions sharing">
+														<button
+															className="shelf-phone-btn end"
+															onClick={(e) => {
+																e.stopPropagation();
+																stopPhoneShare();
+															}}
+														>
+															{t("ui.phoneShare.finish")}
+														</button>
+														<button
+															className="shelf-phone-btn back"
+															onClick={(e) => {
+																e.stopPropagation();
+																setPhoneShareView(true);
+															}}
+														>
+															<ChevronLeft size={11} strokeWidth={2.5} />
+															{t("ui.phoneShare.back")}
+														</button>
+													</div>
+												) : (
+													<div className="shelf-phone-actions">
+														<button
+															className="shelf-phone-btn"
+															onClick={(e) => {
+																e.stopPropagation();
+																setPhoneShareFrom("shelf");
+																startPhoneShare();
+															}}
+														>
+															<Smartphone size={11} strokeWidth={2.2} />
+															{t("ui.phoneShare.button")}
+														</button>
+													</div>
+												))}
+											{phoneShareView ? (
+												<PhoneShare
+													url={phoneShareUrl}
+													error={phoneShareError}
+													connected={phoneConnected}
+													publicNetwork={phonePublicNetwork}
+													onBack={() => {
+														setPhoneShareView(false);
+														if (!phoneShareActive) setPhoneShareError(null);
+														if (phoneShareFrom === "command-center") setBloomMode("command-center");
+													}}
+												/>
+											) : shelfItems.length === 0 && phoneUploads.length === 0 ? (
 												<div className="shelf-empty">
 													<span>{t("ui.app.dropFilesOrSelectedTextHere")}</span>
 												</div>
@@ -4563,6 +5978,36 @@ function App() {
 													ref={shelfGridRef}
 												>
 													<AnimatePresence mode="popLayout" onExitComplete={measureShelfOverflow}>
+														{phoneUploads.map((u) => (
+															<motion.div
+																key={`upload-${u.id}`}
+																layout
+																initial={{ opacity: 0, scale: 0.82 }}
+																animate={{ opacity: 1, scale: 1 }}
+																exit={{ opacity: 0, scale: 0.82, transition: { duration: 0.16 } }}
+																className="shelf-tile is-uploading"
+															>
+																<div className="shelf-tile-preview">
+																	<div className="shelf-tile-placeholder">
+																		<ShelfTypeIcon name={u.name} folder={false} />
+																	</div>
+																	<div className="shelf-upload-overlay">
+																		{u.state === "error" ? (
+																			<SaveRing fraction={0} state="error" />
+																		) : (
+																			<div className="shelf-upload-bar">
+																				<span
+																					style={{
+																						width: `${u.total > 0 ? Math.max(4, (u.received / u.total) * 100) : 4}%`
+																					}}
+																				/>
+																			</div>
+																		)}
+																	</div>
+																</div>
+																<span className="shelf-tile-name">{u.name}</span>
+															</motion.div>
+														))}
 														{shelfItems.map((item) => {
 															const preview = item.path ? shelfThumbs[item.path] : undefined;
 															const thumb = preview?.thumb;
@@ -4632,6 +6077,36 @@ function App() {
 																				) : null}
 																			</>
 																		)}
+																		{/* Being saved to Downloads. */}
+																		<AnimatePresence>
+																			{item.path && shelfSaves[item.path] && (
+																				<motion.div
+																					key="saving"
+																					className="shelf-upload-overlay saving"
+																					initial={{ opacity: 0 }}
+																					animate={{ opacity: 1 }}
+																					exit={{ opacity: 0, transition: { duration: 0.3 } }}
+																				>
+																					<SaveRing
+																						fraction={shelfSaves[item.path].fraction}
+																						state={shelfSaves[item.path].state}
+																					/>
+																				</motion.div>
+																			)}
+																		</AnimatePresence>
+																		{/* Just arrived from the phone. */}
+																		<AnimatePresence>
+																			{item.path && phoneUploadDone.has(item.path) && (
+																				<motion.div
+																					key="upload-done"
+																					className="shelf-upload-overlay done"
+																					initial={{ opacity: 1 }}
+																					exit={{ opacity: 0, transition: { duration: 0.4 } }}
+																				>
+																					<SaveRing fraction={1} state="done" />
+																				</motion.div>
+																			)}
+																		</AnimatePresence>
 																	</div>
 																	<span className="shelf-tile-name">
 																		{item.type === "text"
@@ -4664,7 +6139,7 @@ function App() {
 					</AnimatePresence>
 				</motion.div>
 				<AnimatePresence onExitComplete={() => reportNotchRect.current()}>
-					{agentAlerts.attention.length > 0 && agentAlert?.kind !== "attention" && !isOpen && isVisible && !isHidden && (
+					{agentAlerts.attention.length > 0 && agentAlert?.kind !== "attention" && !isOpen && isVisible && !isHidden && dotPhase === "off" && (
 						<motion.button ref={agentBubbleRef} type="button" className="activity-bubble agent-bubble"
 							style={{ right: "50%", marginRight: getDynamicWidth() / 2 + (showShelfBubble ? 62 : 8) }}
 							initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}

@@ -1,4 +1,4 @@
-import { Download, RefreshCw, FileDown, Upload } from "lucide-react";
+import { Download, FileDown, Upload } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { GithubIcon } from "../icons";
 import { SettingRow } from "./SettingRow";
@@ -18,44 +18,19 @@ interface AboutTabProps {
 	handleImportSettings: () => void;
 }
 
+/** Where Alice's new versions are published. */
+const RELEASES_URL = "https://github.com/Mittsu-u/alice/releases";
+/** The project Alice is based on (GPL-3.0). */
+const BLOOM_URL = "https://github.com/little-systems/bloom";
+
 export function AboutTab({
 	appVersion,
-	autoUpdate,
-	toggleAutoUpdate,
-	updateStatus,
-	updateVersion,
-	checkForUpdates,
-	installUpdate,
 	exportStatus,
 	importStatus,
 	handleExportSettings,
 	handleImportSettings
 }: AboutTabProps) {
 	useTranslation();
-	const getUpdateLabel = () => {
-		switch (updateStatus) {
-			case "checking":
-				return t("settings.about.checking");
-			case "available":
-				return t("settings.about.available", { version: updateVersion });
-			case "uptodate":
-				return t("settings.about.upToDate");
-			case "downloading":
-				return t("settings.about.downloading");
-			case "installing":
-				return t("settings.about.installing");
-			case "error":
-				return t("settings.about.noUpdates");
-			default:
-				return t("settings.about.check");
-		}
-	};
-
-	const getUpdateDesc = () =>
-		updateStatus === "available"
-			? t("settings.about.installDesc")
-			: t("settings.about.currentVersion", { version: appVersion });
-
 	const getExportLabel = () => {
 		if (exportStatus === "exporting") return t("settings.about.exporting");
 		if (exportStatus === "success") return t("settings.about.exported");
@@ -74,48 +49,50 @@ export function AboutTab({
 		<div className="about-tab-container">
 			<div className="about-header">
 				<img
-					src="/bloom.png"
+					src="/alice.png"
 					className="about-logo"
 					alt={t("ui.aboutTab.bloomLogo")}
 					draggable={false}
 				/>
-				<h1 className="about-title">Bloom</h1>
+				<h1 className="about-title">Alice</h1>
 				<p className="about-version">{t("settings.about.version", { version: appVersion })}</p>
 				<p className="about-credit">
 					{t("settings.about.madeWith")} <span className="about-heart">❤️</span>{" "}
 					{t("settings.about.by")}{" "}
 					<button
 						className="about-author"
-						onClick={() => openUrl("https://github.com/SehajveerSingh2005")}
+						onClick={() => openUrl("https://github.com/Mittsu-u")}
+						title={t("ui.aboutTab.authorTitle")}
+					>
+						<GithubIcon size={12} />
+						<span>Mittsu-u</span>
+					</button>
+				</p>
+				{/* Alice is a modified version of Bloom (GPL-3.0); the credit stays. */}
+				<p className="about-credit about-based-on">
+					{t("ui.aboutTab.basedOn")}{" "}
+					<button
+						className="about-author"
+						onClick={() => openUrl(BLOOM_URL)}
 						title={t("settings.about.authorTitle")}
 					>
 						<GithubIcon size={12} />
-						<span>{t("ui.aboutTab.sehaz")}</span>
+						<span>Bloom · {t("ui.aboutTab.sehaz")}</span>
 					</button>
+					<span className="about-license">GPL-3.0</span>
 				</p>
 			</div>
 
 			<div className="setting-group-label">{t("settings.groups.updates")}</div>
 			<div className="setting-group">
+				{/* Alice doesn't update itself; new versions are on GitHub. */}
 				<SettingRow
-					previewId="auto-update"
 					icon={Download}
-					label={t("settings.about.autoUpdate")}
-					desc={t("settings.about.autoUpdateDesc")}
-				>
-					<label className="toggle-switch">
-						<input type="checkbox" checked={autoUpdate} onChange={toggleAutoUpdate} />
-						<span className="slider"></span>
-					</label>
-				</SettingRow>
-
-				<SettingRow
-					icon={RefreshCw}
-					label={getUpdateLabel()}
-					desc={getUpdateDesc()}
+					label={t("ui.aboutTab.newVersions")}
+					desc={t("ui.aboutTab.newVersionsDesc", { version: appVersion })}
 					action
 					divider={false}
-					onClick={() => (updateStatus === "available" ? installUpdate() : checkForUpdates())}
+					onClick={() => openUrl(RELEASES_URL)}
 				/>
 			</div>
 

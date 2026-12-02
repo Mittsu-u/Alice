@@ -11,14 +11,7 @@ import type { useSettings } from "./useSettings";
 type Settings = ReturnType<typeof useSettings>;
 
 function startIconSource(icon: string) {
-	const icons: Record<string, string> = {
-		default: "/bloom.png",
-		windows: "/windows-11.png",
-		"bloom-colorful": "/bloom-colorful.png",
-		"bloom-golden": "/bloom-golden.png",
-		"bloom-biscuit": "/bloom-biscuit.png"
-	};
-	return icon.startsWith("custom:") ? icon.slice(7) : (icons[icon] ?? "/bloom.png");
+	return icon.startsWith("custom:") ? icon.slice(7) : "/windows-11.png";
 }
 
 function TaskViewIcon() {
@@ -139,10 +132,22 @@ export function PreviewDock({ settings, revealed }: { settings: Settings; reveal
 					(settings.dockAdaptive && settings.dockMode === "fixed" ? " dock-adaptive" : "")
 				}
 				initial={{ y: settings.dockMode === "fixed" ? 20 : 75, opacity: 0 }}
-				animate={{ y: settings.dockMode === "peek" && !revealed ? 42 : 0, opacity: 1 }}
+				animate={{
+					y: settings.dockMode === "smart" && settings.dockHideOnDesktop && !revealed ? 42 : 0,
+					opacity: 1
+				}}
 				transition={{ type: "spring", stiffness: 420, damping: 30 }}
+				// The dock's own opacity and tone (Settings > Appearance), as on screen.
+				style={
+					{
+						"--dock-mix": Math.abs(settings.dockTone) / 100,
+						"--dock-target": settings.dockTone < 0 ? 0 : 255,
+						"--dock-alpha": (100 - settings.dockTransparency) / 100
+						// CSS custom properties aren't part of motion's style type.
+					} as any
+				}
 			>
-				<EdgeSurface edge="bottom" flares />
+				<EdgeSurface edge="bottom" flares={false} />
 				<div className="dock-reorder-container">
 					{item(
 						"Start",
